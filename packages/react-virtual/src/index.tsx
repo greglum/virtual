@@ -48,10 +48,11 @@ export type ReactVirtualizerOptions<
    *
    * Requirements when enabled:
    * - Item elements must be `position: absolute`; in `'transform'` mode they
-   *   must also be anchored with `top: 0` / `left: 0`.
+   *   must also be anchored with `top: 0` / `left: 0` (`right: 0` instead of
+   *   `left: 0` in a horizontal list with `isRtl`).
    * - Item elements must NOT set the main-axis position in their style — the
-   *   virtualizer owns `top` / `left` in `'position'` mode and `transform` in
-   *   `'transform'` mode.
+   *   virtualizer owns `top` / `left` (`right` in a horizontal list with
+   *   `isRtl`) in `'position'` mode and `transform` in `'transform'` mode.
    * - The inner size container must receive `virtualizer.containerRef` and
    *   must NOT set `height` / `width` in its style.
    * - For multi-lane layouts (grids / masonry), the cross-axis position
@@ -69,9 +70,10 @@ export type ReactVirtualizerOptions<
    *   Promotes items to their own compositor layer — usually smoother on long
    *   lists, but creates a stacking context and can interfere with
    *   `position: fixed` descendants. Item elements must still be anchored with
-   *   `position: absolute`, `top: 0`, and `left: 0`.
-   * - `'position'`: writes `top` / `left`. Item elements must be
-   *   `position: absolute`.
+   *   `position: absolute`, `top: 0`, and `left: 0` (`right: 0` in a
+   *   horizontal list with `isRtl`).
+   * - `'position'`: writes `top` / `left` (`right` in a horizontal list with
+   *   `isRtl`). Item elements must be `position: absolute`.
    */
   directDomUpdatesMode?: 'position' | 'transform'
 }
@@ -155,12 +157,16 @@ function useVirtualizerBase<
     const next = item.start - instance.options.scrollMargin
     if (state.lastPositions.get(el) === next) return
     state.lastPositions.set(el, next)
+    // An RTL list starts at the container's right edge.
+    const rtl = horizontal && instance.options.isRtl
     if (state.mode === 'transform') {
       el.style.transform = horizontal
-        ? `translate3d(${next}px, 0, 0)`
+        ? `translate3d(${rtl ? -next : next}px, 0, 0)`
         : `translate3d(0, ${next}px, 0)`
     } else {
-      el.style[horizontal ? 'left' : 'top'] = `${next}px`
+      // A row anchored with `left: 0` would stretch between both edges.
+      if (rtl) el.style.left = 'auto'
+      el.style[rtl ? 'right' : horizontal ? 'left' : 'top'] = `${next}px`
     }
   }
 

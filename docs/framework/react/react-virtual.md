@@ -85,6 +85,7 @@ const virtualizer = useVirtualizer({
 - Item elements must be `position: absolute`; in `'transform'` mode they must also be anchored with `top: 0` / `left: 0`.
 - Item elements must **not** set the main-axis position in their style — the virtualizer owns `top` / `left` in `'position'` mode and `transform` in `'transform'` mode.
 - The inner size container must receive `virtualizer.containerRef` and must **not** set `height` / `width` in its style.
+- In a horizontal list with `isRtl: true`, rows are placed from the right edge: anchor them with `right: 0` instead of `left: 0` in `'transform'` mode. In `'position'` mode the virtualizer writes `right` instead of `left`. Do not mirror the list yourself, for example with `scaleX(-1)`.
 - For multi-lane layouts (grids / masonry), the cross-axis position (e.g. `left: ${(item.lane * 100) / lanes}%`) is stable per item and must still be set in your JSX — only the main axis is automated.
 
 > ⚠️ This flag is intended to be set once at mount. Toggling it (or `directDomUpdatesMode`) at runtime can leave stale inline styles on items and the container.
@@ -131,8 +132,8 @@ return (
 - **Type**: `'position' | 'transform'`
 - **Default**: `'transform'`
 - **Description**: Controls how `directDomUpdates` positions item elements.
-  - `'transform'` (default): writes `transform: translate3d(...)`. Promotes items to their own compositor layer — usually smoother on long lists, but creates a stacking context and can interfere with `position: fixed` descendants. Item elements must be anchored with `position: absolute`, `top: 0`, and `left: 0`.
-  - `'position'`: writes `top` / `left`. Item elements must be `position: absolute`.
+  - `'transform'` (default): writes `transform: translate3d(...)`. Promotes items to their own compositor layer — usually smoother on long lists, but creates a stacking context and can interfere with `position: fixed` descendants. Item elements must be anchored with `position: absolute`, `top: 0`, and `left: 0` (`right: 0` in a horizontal list with `isRtl`).
+  - `'position'`: writes `top` / `left` (`right` in a horizontal list with `isRtl`). Item elements must be `position: absolute`.
 
 #### Example
 
