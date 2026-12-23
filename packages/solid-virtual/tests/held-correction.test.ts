@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { createRoot } from 'solid-js'
+import { createRoot, createSignal } from 'solid-js'
 
 import { _resetIOSDetectionForTests, createVirtualizer } from '../src/index'
 
@@ -21,14 +21,16 @@ afterEach(() => {
 })
 
 test.each([
-  ['read on attach', {}],
+  ['read on attach', 100, {}],
   [
     'rendered before attach',
+    100,
     { initialOffset: 1000, initialRect: { width: 400, height: 200 } },
   ],
+  ['added by an option change', 0, {}],
 ])(
   'WebKit: rows return to their layout position once a held correction is written (%s)',
-  (_, initial) => {
+  (_, initialCount, initial) => {
     const el = document.createElement('div')
     Object.defineProperties(el, {
       scrollHeight: { value: 5000 },
@@ -36,9 +38,13 @@ test.each([
       scrollTop: { value: 1000, writable: true },
     })
 
-    createRoot((dispose) => {
-      const virtualizer = createVirtualizer<HTMLDivElement, HTMLDivElement>({
-        count: 100,
+    const [count, setCount] = createSignal(initialCount)
+    const { virtualizer, dispose } = createRoot((dispose) => ({
+      dispose,
+      virtualizer: createVirtualizer<HTMLDivElement, HTMLDivElement>({
+        get count() {
+          return count()
+        },
         overscan: 5,
         estimateSize: () => 50,
         getScrollElement: () => el,
@@ -50,30 +56,31 @@ test.each([
           el.scrollTop = offset + adjustments
         },
         ...initial,
-      })
-      const starts = () =>
-        virtualizer
-          .getVirtualItems()
-          .slice(0, 5)
-          .map((item) => [item.index, item.start])
+      }),
+    }))
+    setCount(100)
+    const starts = () =>
+      virtualizer
+        .getVirtualItems()
+        .slice(0, 5)
+        .map((item) => [item.index, item.start])
 
-      // Row 18 grows above the viewport with rows 15 to 17 rendered before it.
-      el.dispatchEvent(new Event('wheel'))
-      virtualizer.resizeItem(18, 90)
-      expect(el.scrollTop).toBe(1000)
-      expect(starts()[0]).toEqual([15, 710])
+    // Row 18 grows above the viewport with rows 15 to 17 rendered before it.
+    el.dispatchEvent(new Event('wheel'))
+    virtualizer.resizeItem(18, 90)
+    expect(el.scrollTop).toBe(1000)
+    expect(starts()[0]).toEqual([15, 710])
 
-      // The wheel rests: the correction is written and nothing is shifted.
-      vi.advanceTimersByTime(1000)
-      expect(el.scrollTop).toBe(1040)
-      expect(starts()).toEqual([
-        [15, 750],
-        [16, 800],
-        [17, 850],
-        [18, 900],
-        [19, 990],
-      ])
-      dispose()
-    })
+    // The wheel rests: the correction is written and nothing is shifted.
+    vi.advanceTimersByTime(1000)
+    expect(el.scrollTop).toBe(1040)
+    expect(starts()).toEqual([
+      [15, 750],
+      [16, 800],
+      [17, 850],
+      [18, 900],
+      [19, 990],
+    ])
+    dispose()
   },
 )
