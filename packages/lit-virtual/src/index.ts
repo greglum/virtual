@@ -56,7 +56,10 @@ class VirtualizerControllerBase<
   public setOptions(
     options: Partial<VirtualizerOptions<TScrollElement, TItemElement, TKey>>,
   ) {
-    if (!this.applyOptions(options)) return
+    const { changed, hasCount } = this.applyOptions(options)
+    if (!changed && !(hasCount && this.edgeKeysChanged())) {
+      return
+    }
 
     this.virtualizer.setOptions(this.resolveOptions(this.options))
     if (this.cleanup) this.virtualizer._willUpdate()
@@ -92,19 +95,48 @@ class VirtualizerControllerBase<
     cleanup?.()
   }
 
+  // Match virtual-core's end-anchored edge-key check so same-count list shifts
+  // (append-with-trim, prepend-with-trim, replacements) with a stable
+  // `getItemKey` reference reach core instead of short-circuiting.
+  private edgeKeysChanged(): boolean {
+    const { anchorTo, count, enabled, getItemKey } = this.virtualizer.options
+    if (
+      !enabled ||
+      anchorTo !== 'end' ||
+      this.virtualizer.scrollElement === null ||
+      count !== this.options.count
+    ) {
+      return false
+    }
+
+    const cache = this.virtualizer.measurementsCache
+    if (count === 0 || cache.length !== count) return false
+
+    const sameKey = (a: unknown, b: unknown) =>
+      a === b || (Number.isNaN(a) && Number.isNaN(b))
+
+    return (
+      !sameKey(getItemKey(0), cache[0]?.key) ||
+      (count > 1 && !sameKey(getItemKey(count - 1), cache[count - 1]?.key))
+    )
+  }
+
   private applyOptions(
     partial: Partial<VirtualizerOptions<TScrollElement, TItemElement, TKey>>,
-  ): boolean {
+  ): { changed: boolean; hasCount: boolean } {
     const next: VirtualizerOptions<TScrollElement, TItemElement, TKey> = {
       ...this.options,
     }
     let changed = false
+    let hasCount = false
 
     for (const key in partial) {
       if (!Object.prototype.hasOwnProperty.call(partial, key)) continue
 
       const value = partial[key as keyof typeof partial]
       if (value === undefined) continue
+
+      if (key === 'count') hasCount = true
 
       if (!Object.is(next[key as keyof typeof next], value)) {
         changed = true
@@ -113,7 +145,7 @@ class VirtualizerControllerBase<
     }
 
     if (changed) this.options = next
-    return changed
+    return { changed, hasCount }
   }
 
   private resolveOptions(
