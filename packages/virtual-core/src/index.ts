@@ -176,6 +176,36 @@ const addEventListenerOptions = {
   passive: true,
 }
 
+const getWindowRect = (win: Window): Rect => {
+  const doc = win.document as Document | undefined
+  const root = doc?.compatMode === 'BackCompat' ? null : doc?.documentElement
+  const clientWidth = root?.clientWidth ?? 0
+  const clientHeight = root?.clientHeight ?? 0
+  // Per CSSOM View, elementFromPoint(x, y) returns null when (x, y) falls
+  // outside the layout viewport excluding classic scrollbars, and returns an
+  // element (at least the root) when inside. This distinguishes classic
+  // scrollbars from mobile layout-viewport expansion and fractional
+  // initial-scale rounding, where innerWidth/Height > clientWidth/Height with
+  // no scrollbar inset.
+  const isScrollbarInset = (x: number, y: number) =>
+    typeof doc?.elementFromPoint !== 'function' ||
+    doc.elementFromPoint(x, y) === null
+  return {
+    width:
+      clientWidth > 0 &&
+      clientWidth < win.innerWidth &&
+      isScrollbarInset(clientWidth, 0)
+        ? clientWidth
+        : win.innerWidth,
+    height:
+      clientHeight > 0 &&
+      clientHeight < win.innerHeight &&
+      isScrollbarInset(0, clientHeight)
+        ? clientHeight
+        : win.innerHeight,
+  }
+}
+
 export const observeWindowRect = (
   instance: Virtualizer<Window, any, any>,
   cb: (rect: Rect) => void,
@@ -185,15 +215,43 @@ export const observeWindowRect = (
     return
   }
 
-  const handler = () => {
-    cb({ width: element.innerWidth, height: element.innerHeight })
+  let lastWidth: number
+  let lastHeight: number
+  const notify = (next: Rect) => {
+    lastWidth = next.width
+    lastHeight = next.height
+    cb(next)
   }
-  handler()
+
+  notify(getWindowRect(element))
+
+  const handler = () => {
+    notify(getWindowRect(element))
+  }
+
+  const visualViewport =
+    typeof element.visualViewport?.addEventListener === 'function' &&
+    typeof element.visualViewport.removeEventListener === 'function'
+      ? element.visualViewport
+      : null
+  const onVisualViewportResize = () => {
+    const next = getWindowRect(element)
+    if (next.width === lastWidth && next.height === lastHeight) {
+      return
+    }
+    notify(next)
+  }
 
   element.addEventListener('resize', handler, addEventListenerOptions)
+  visualViewport?.addEventListener(
+    'resize',
+    onVisualViewportResize,
+    addEventListenerOptions,
+  )
 
   return () => {
     element.removeEventListener('resize', handler)
+    visualViewport?.removeEventListener('resize', onVisualViewportResize)
   }
 }
 
@@ -443,6 +501,8 @@ type ScrollState = {
 
   // target tracking
   lastTargetOffset: number
+  // The target was clamped by a sizer shorter than the layout.
+  targetClamped?: boolean
 
   // settling
   stableFrames: number
@@ -518,6 +578,12 @@ export class Virtualizer<
   private unsubs: Array<void | (() => void)> = []
   options!: Required<VirtualizerOptions<TScrollElement, TItemElement, TKey>>
   private _ownInitialOffset = false
+  // The element `cleanup` let go of, to tell a reattach to it from a new one.
+  private _detachedFrom: TScrollElement | null = null
+  // Where the element was the last time the virtualizer saw it: read right
+  // after each write and at each scroll event. A reattach compares the
+  // element with it.
+  private _lastSeenOffset: number | null = null
   scrollElement: TScrollElement | null = null
   targetWindow: (Window & typeof globalThis) | null = null
   isScrolling = false
@@ -793,6 +859,15 @@ export class Virtualizer<
         if (this.options.useAnimationFrameWithResizeObserver) {
           frames.schedule(run)
         } else {
+          // A render that the notify queues in microtasks (Vue and Lit do this)
+          // also mounts rows inside this delivery. The browser gathers the
+          // next observations after all of them, so only a task ends it (#1501).
+          queueMicrotask(() => {
+            delivering = true
+            setTimeout(() => {
+              delivering = false
+            })
+          })
           delivering = true
           try {
             run()
@@ -1288,6 +1363,8 @@ export class Virtualizer<
     // A write to the old element will never be read back.
     this.pendingWrite = null
     this._ownWriteAt = null
+    // An attach runs `cleanup` too, with nothing attached: keep the record.
+    if (this.scrollElement !== null) this._detachedFrom = this.scrollElement
     this.scrollElement = null
     this.targetWindow = null
   }
@@ -1325,7 +1402,25 @@ export class Virtualizer<
       if (!this._ownInitialOffset) {
         const offset = this._readElementOffset()
         if (offset !== null) this.scrollOffset = offset
+      } else if (
+        scrollElement === this._detachedFrom &&
+        this.scrollOffset !== null
+      ) {
+        // Back on the element it let go of, as React StrictMode does right
+        // after the mount. Something can scroll it in between (Next.js resets
+        // the window on navigation, #646): start there. An element still
+        // where it was last seen did not move, and the cached offset stays:
+        // a clamped mount write, or a correction held back for a touch.
+        const offset = this._readElementOffset()
+        if (
+          offset !== null &&
+          this._lastSeenOffset !== null &&
+          Math.abs(offset - this._lastSeenOffset) > 1
+        ) {
+          this.scrollOffset = offset
+        }
       }
+      this._detachedFrom = null
 
       this.elementsCache.forEach((cached) => {
         this.observer.observe(cached)
@@ -1334,6 +1429,10 @@ export class Virtualizer<
       let observing = false
       this.unsubs.push(
         this.options.observeElementRect(this, (rect) => {
+          // A list hidden with `display: none` reports 0x0. Under
+          // useCachedMeasurements keep the size it holds, or `initialRect`, so
+          // its rows stay (#823), as rows keep theirs, or `estimateSize`.
+          if (this.options.useCachedMeasurements) return
           this.scrollRect = rect
           this.maybeNotify()
           // A render inside a delivery can detach rows without a ref-null
@@ -1357,6 +1456,8 @@ export class Virtualizer<
             offset < 0 || (elementMax !== null && offset > elementMax + 1)
           const elementOffset = offset
           this._lastElementOffset = elementOffset
+          // Read, not `offset`: a custom observer can report another position.
+          this._lastSeenOffset = this._readElementOffset()
           // Everything below works in layout coordinates.
           offset = this._toLayoutOffset(offset)
 
@@ -1381,6 +1482,7 @@ export class Virtualizer<
             // from: reconcile writes the target again, even when the layout
             // came back to the same end.
             this.scrollState.lastTargetOffset = offset
+            this.scrollState.targetClamped = true
           } else if (
             externalRetiresCommand({
               kind,
@@ -1523,6 +1625,9 @@ export class Virtualizer<
       // list can change the range again.
       this._readTrailing(this._elementMaxScrollOffset())
       this.maybeNotify()
+    } else if (!this.isScrolling && this.options.anchorTo !== 'end') {
+      // A list anchored to the end goes back there at its next append.
+      this._adoptSilentReset()
     }
 
     // The consumer has committed the sizer.
@@ -1697,6 +1802,7 @@ export class Virtualizer<
     }
     const offset = this.getScrollStateTarget(state)
     state.lastTargetOffset = offset
+    state.targetClamped = this._isShortOfLayout(state, offset)
     // The hold flushed just before can leave a clamp retry (#1258); it
     // would write its old target over this command.
     this._clampedAdjustment = null
@@ -1723,6 +1829,24 @@ export class Virtualizer<
       return horizontal ? el.scrollX! * ((isRtl && -1) || 1) : el.scrollY
     }
     return null
+  }
+
+  // Moving the scroll element in the DOM, as React does to reorder keyed
+  // siblings, puts it back at 0 without a scroll event, and the rows of the
+  // old position stay rendered out of view. Start from 0 then. With no
+  // room to scroll, it is clamped and reports that itself, or it is hidden
+  // and gets its position back when it shows.
+  private _adoptSilentReset = () => {
+    if (
+      (this._lastSeenOffset ?? 0) <= 1 ||
+      this._readElementOffset() !== 0 ||
+      (this._elementMaxScrollOffset() ?? 0) <= 0
+    ) {
+      return
+    }
+    this._lastSeenOffset = 0
+    this.scrollOffset = this._toLayoutOffset(0)
+    this.maybeNotify()
   }
 
   // Whether a scrollTop write made now would reach the element and stay:
@@ -1845,13 +1969,12 @@ export class Virtualizer<
     })
   }
   private getScrollStateTarget(state: ScrollState) {
-    const offsetInfo =
-      state.index == null
-        ? undefined
-        : state.toEnd
-          ? ([Math.max(this.getMaxScrollOffset(), 0)] as const)
-          : this._getOffsetForIndex(state.index, state.align, state.autoEdge)
-    return offsetInfo ? offsetInfo[0] : state.lastTargetOffset
+    if (state.index == null) return state.lastTargetOffset
+    if (state.toEnd) return Math.max(this.getMaxScrollOffset(), 0)
+    return (
+      this._getOffsetForIndex(state.index, state.align, state.autoEdge)
+        ?.offset ?? state.lastTargetOffset
+    )
   }
   private reconcileScroll() {
     if (!this.scrollState) return
@@ -1959,6 +2082,10 @@ export class Virtualizer<
           isSmoothScroll(this.scrollState) && distance > viewport
 
         this.scrollState.lastTargetOffset = targetOffset
+        this.scrollState.targetClamped = this._isShortOfLayout(
+          this.scrollState,
+          targetOffset,
+        )
         if (keepSmooth) {
           // A smooth retarget travels again, so its intermediate scroll
           // events must not read as an external scroll away from the target.
@@ -2948,9 +3075,10 @@ export class Virtualizer<
     }
     if ('document' in el) {
       const doc = el.document.documentElement
+      const viewport = getWindowRect(el)
       return this.options.horizontal
-        ? doc.scrollWidth - el.innerWidth
-        : doc.scrollHeight - el.innerHeight
+        ? doc.scrollWidth - viewport.width
+        : doc.scrollHeight - viewport.height
     }
     return null
   }
@@ -3074,18 +3202,17 @@ export class Virtualizer<
     return this.getDistanceFromEnd() <= threshold
   }
 
-  getOffsetForAlignment = (
+  // The offset an alignment asks for before the sizer clamps it, and the
+  // offset written.
+  private _getAlignedOffset = (
     toOffset: number,
     align: ScrollAlignment,
     itemSize = 0,
   ) => {
-    if (!this.scrollElement) return 0
-
     const size = this.getSize()
-    const scrollOffset = this.getScrollOffset()
 
     if (align === 'auto') {
-      align = toOffset >= scrollOffset + size ? 'end' : 'start'
+      align = toOffset >= this.getScrollOffset() + size ? 'end' : 'start'
     }
 
     if (align === 'center') {
@@ -3098,7 +3225,19 @@ export class Virtualizer<
 
     const maxOffset = this.getMaxScrollOffset()
 
-    return Math.max(Math.min(maxOffset, toOffset), 0)
+    return {
+      offset: Math.max(Math.min(maxOffset, toOffset), 0),
+      natural: toOffset,
+    }
+  }
+
+  getOffsetForAlignment = (
+    toOffset: number,
+    align: ScrollAlignment,
+    itemSize = 0,
+  ) => {
+    if (!this.scrollElement) return 0
+    return this._getAlignedOffset(toOffset, align, itemSize).offset
   }
 
   // The edge of the viewport an item is past, which is the edge `auto`
@@ -3122,16 +3261,19 @@ export class Virtualizer<
     return
   }
 
-  getOffsetForIndex = (index: number, align: ScrollAlignment = 'auto') =>
-    this._getOffsetForIndex(index, align)
+  getOffsetForIndex = (index: number, align: ScrollAlignment = 'auto') => {
+    const target = this._getOffsetForIndex(index, align)
+    return target ? ([target.offset, target.align] as const) : undefined
+  }
 
   // `autoEdge`: the edge an in-flight `auto` command brings the item to (see
-  // `ScrollState`), in place of the one the current position gives.
+  // `ScrollState`), in place of the one the current position gives. `natural`
+  // is the alignment target before the sizer clamps it.
   private _getOffsetForIndex(
     index: number,
     align: ScrollAlignment,
     autoEdge = align === 'auto' ? this.getAutoEdge(index) : undefined,
-  ) {
+  ): { offset: number; align: ScrollAlignment; natural: number } | undefined {
     index = Math.max(0, Math.min(index, this.options.count - 1))
 
     const size = this.getSize()
@@ -3143,7 +3285,9 @@ export class Virtualizer<
     if (!item) return
 
     if (align === 'auto') {
-      if (autoEdge === undefined) return [scrollOffset, align] as const
+      if (autoEdge === undefined) {
+        return { offset: scrollOffset, align, natural: scrollOffset }
+      }
       // An item larger than the viewport shows its start.
       const fits =
         size <= 0 ||
@@ -3184,18 +3328,49 @@ export class Virtualizer<
       // it would leave the item wholly above the viewport, the extra is not
       // unmeasured borders or padding: align to the item's own end (#1459).
       if (toOffset + scrollPaddingStart >= item.end) toOffset = ownEnd
-      return [Math.max(Math.min(toOffset, maxOffset), 0), align] as const
+      return {
+        offset: Math.max(Math.min(toOffset, maxOffset), 0),
+        align,
+        natural: ownEnd,
+      }
     }
 
+    const { scrollPaddingStart, scrollPaddingEnd } = this.options
+    // Center in the area the scroll paddings leave free, like CSS
+    // `scroll-padding`, so a sticky header or footer does not push the item
+    // off center. When they leave none, the center goes to the start padding.
+    const freeSize = Math.max(size - scrollPaddingStart - scrollPaddingEnd, 0)
     const toOffset =
       align === 'end'
-        ? item.end + this.options.scrollPaddingEnd
-        : item.start - this.options.scrollPaddingStart
+        ? item.end + scrollPaddingEnd
+        : align === 'center'
+          ? item.start - scrollPaddingStart + (size - freeSize) / 2
+          : item.start - scrollPaddingStart
 
-    return [
-      this.getOffsetForAlignment(toOffset, align, item.size),
+    if (!this.scrollElement) return { offset: 0, align, natural: 0 }
+    return {
+      ...this._getAlignedOffset(toOffset, align, item.size),
       align,
-    ] as const
+    }
+  }
+
+  private _isShortOfLayout = (
+    target: Pick<ScrollState, 'index' | 'align' | 'autoEdge' | 'toEnd'>,
+    offset: number,
+  ) => {
+    if (target.index == null || target.toEnd) return false
+    if (this._elementMaxScrollOffset() === null) return false
+    const info = this._getOffsetForIndex(
+      target.index,
+      target.align,
+      target.autoEdge,
+    )
+    if (info === undefined) return false
+    const layoutMax = Math.max(
+      this._getLayoutTotalSize() + this.options.scrollMargin - this.getSize(),
+      0,
+    )
+    return offset < Math.min(info.natural, layoutMax) - 1
   }
 
   scrollToOffset = (
@@ -3369,6 +3544,7 @@ export class Virtualizer<
           ...target,
           startedAt: this.now(),
           lastTargetOffset: offset,
+          targetClamped: this._isShortOfLayout(target, offset),
           stableFrames: 0,
           phase: 'queued',
           behavior,
@@ -3404,6 +3580,7 @@ export class Virtualizer<
       ...target,
       startedAt: this.now(),
       lastTargetOffset: offset,
+      targetClamped: this._isShortOfLayout(target, offset),
       stableFrames: 0,
       behavior,
       phase: initialScrollPhase(
@@ -3574,6 +3751,9 @@ export class Virtualizer<
       { behavior, adjustments },
       this,
     )
+    // Where the write left the element: clamped, ignored, or not landed yet.
+    const seen = this._readElementOffset()
+    if (seen !== null) this._lastSeenOffset = seen
     return write
   }
 
@@ -3631,7 +3811,8 @@ export class Virtualizer<
   // A prepend's anchor moves the viewport with the rows it shows. An offset
   // target moves with it. An index command that had landed is done: the
   // reader stays on the rows it was aimed at, and its index now names
-  // others. An end target is still the end.
+  // others; one clamped short of its target reports that it was not reached.
+  // An end target is still the end.
   private _followAnchor = (delta: number) => {
     this._followOffsetTarget(delta)
     const state = this.scrollState
@@ -3640,7 +3821,7 @@ export class Virtualizer<
       !state.toEnd &&
       this._landedBeforeAnchor(state, delta)
     ) {
-      state.reached = true
+      state.reached = !state.targetClamped
       this.scrollState = null
     }
   }
