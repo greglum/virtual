@@ -58,10 +58,7 @@ class VirtualizerControllerBase<
   ) {
     if (
       !this.applyOptions(options) &&
-      !(
-        (options.count !== undefined || options.getItemKey !== undefined) &&
-        this.edgeKeysChanged()
-      )
+      !(options.count !== undefined && this.edgeKeysChanged())
     ) {
       return
     }

@@ -693,17 +693,18 @@ test('setOptions treats NaN edge keys as equal and preserves signed-zero equalit
   controller.hostDisconnected()
 })
 
-test('setOptions skips edge-key probe on partial updates without a defined count or getItemKey', () => {
+test('setOptions skips edge-key probe on partial updates without a defined count', () => {
   const tracker = createHost()
   const scrollEl = document.createElement('div')
   const items = [{ id: 'a' }, { id: 'b' }]
+  const getItemKey = (i: number) => items[i]!.id
   const controller = new VirtualizerController(tracker.host, {
     count: items.length,
     overscan: 2,
     anchorTo: 'end',
     getScrollElement: () => scrollEl,
     estimateSize: () => 50,
-    getItemKey: (i) => items[i]!.id,
+    getItemKey,
   })
   controller.hostConnected()
   controller.getVirtualizer().getVirtualItems()
@@ -713,6 +714,10 @@ test('setOptions skips edge-key probe on partial updates without a defined count
   expect(() => controller.setOptions({})).not.toThrow()
   expect(() => controller.setOptions({ count: undefined })).not.toThrow()
   expect(() => controller.setOptions({ overscan: 2 })).not.toThrow()
+  expect(() => controller.setOptions({ getItemKey })).not.toThrow()
+  expect(() =>
+    controller.setOptions({ count: undefined, getItemKey }),
+  ).not.toThrow()
   expect(tracker.requestUpdateCount).toBe(beforePartial)
 
   controller.setOptions({ count: items.length })
