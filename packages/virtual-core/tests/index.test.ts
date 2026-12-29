@@ -973,6 +973,81 @@ test('initialMeasurementsCache: empty-count edge cases (measure, lane change, om
   expect(asyncPartial['getMeasurements']()).toEqual(
     directPartial['getMeasurements'](),
   )
+
+  // 6. Calling measure() before the first layout preserves initialMeasurementsCache
+  const measureBeforeLayout = new Virtualizer({
+    count: 30,
+    estimateSize: () => 50,
+    getScrollElement: () => null,
+    scrollToFn: vi.fn(),
+    observeElementRect: vi.fn(),
+    observeElementOffset: vi.fn(),
+    initialMeasurementsCache: [
+      { index: 0, key: 0, start: 0, end: 120, size: 120, lane: 0 },
+    ],
+  })
+  measureBeforeLayout.measure()
+  expect(measureBeforeLayout.getTotalSize()).toBe(1570)
+  expect(measureBeforeLayout.takeSnapshot()).toHaveLength(1)
+
+  // 7. Repeated empty renders do not combine two different snapshots
+  const snapA = [
+    { index: 0, key: 0, start: 0, end: 120, size: 120, lane: 0 },
+    { index: 1, key: 1, start: 120, end: 190, size: 70, lane: 0 },
+  ]
+  const snapB = [
+    { index: 0, key: 0, start: 0, end: 200, size: 200, lane: 0 },
+    { index: 2, key: 2, start: 250, end: 340, size: 90, lane: 0 },
+  ]
+  const repeatedEmpty = new Virtualizer({
+    count: 0,
+    estimateSize: () => 50,
+    getScrollElement: () => null,
+    scrollToFn: vi.fn(),
+    observeElementRect: vi.fn(),
+    observeElementOffset: vi.fn(),
+    initialMeasurementsCache: snapA,
+  })
+  repeatedEmpty['getMeasurements']()
+  repeatedEmpty.setOptions({
+    ...repeatedEmpty.options,
+    initialMeasurementsCache: snapB,
+  })
+  repeatedEmpty['getMeasurements']()
+  repeatedEmpty.setOptions({ ...repeatedEmpty.options, count: 3 })
+  expect(repeatedEmpty['getMeasurements']().map((m) => m.size)).toEqual([
+    120, 70, 50,
+  ])
+
+  // 8. Enabling a disabled empty virtualizer with a new lane count keeps its fresh snapshot
+  const snapNine = Array.from({ length: 9 }, (_, i) => ({
+    index: i,
+    key: i,
+    start: 0,
+    end: i === 0 ? 260 : 50,
+    size: i === 0 ? 260 : 50,
+    lane: i % 3,
+  }))
+  const disabledThenEnabled = new Virtualizer({
+    count: 0,
+    lanes: 2,
+    enabled: false,
+    estimateSize: () => 50,
+    getScrollElement: () => null,
+    scrollToFn: vi.fn(),
+    observeElementRect: vi.fn(),
+    observeElementOffset: vi.fn(),
+  })
+  disabledThenEnabled['getMeasurements']()
+  disabledThenEnabled.setOptions({
+    ...disabledThenEnabled.options,
+    enabled: true,
+    lanes: 3,
+    initialMeasurementsCache: snapNine,
+  })
+  disabledThenEnabled['getMeasurements']()
+  disabledThenEnabled.setOptions({ ...disabledThenEnabled.options, count: 9 })
+  expect(disabledThenEnabled.getTotalSize()).toBe(360)
 })
 
 test('setOptions: explicit value overrides default', () => {

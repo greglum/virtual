@@ -576,13 +576,16 @@ export class Virtualizer<
   private prevLanes: number | undefined = undefined
   private lanesChangedFlag = false
   private lanesSettling = false
-  // Whether `initialMeasurementsCache` has finished seeding sizes and lanes.
-  // It is marked applied once applied with `count > 0` (or cleared by a lane
-  // change or full `measure()`): a list that starts empty at `count: 0` can
-  // still restore multi-lane assignments when items arrive, while a list that
-  // empties and refills keeps the sizes measured since mount. `enabled: false`
+  // Whether `initialMeasurementsCache` has seeded `itemSizeCache`. It is
+  // read once: a list that empties and refills keeps the sizes measured
+  // since, rather than going back to the snapshot's. `enabled: false`
   // resets it along with the sizes.
   private initialMeasurementsCacheApplied = false
+  // When `initialMeasurementsCache` is consumed at `count === 0`, item
+  // indexes cannot be validated against `getItemKey(index)` yet; hold the
+  // snapshot until the first `count > 0` pass so multi-lane assignments still
+  // restore once items arrive.
+  private pendingInitialLanes: Array<VirtualItem<TKey>> | null = null
   private pendingScrollAnchor: PendingScrollAnchor | null = null
   scrollRect: Rect | null = null
   /**
@@ -2192,6 +2195,7 @@ export class Virtualizer<
         this.itemSizeCache.clear()
         this.laneAssignments.clear()
         this.initialMeasurementsCacheApplied = false
+        this.pendingInitialLanes = null
         return []
       }
 
@@ -2216,30 +2220,19 @@ export class Virtualizer<
         this._singleLaneMeasurements = null
         this.itemSizeCache.clear()
         this.laneAssignments.clear() // Clear lane cache for new lane count
-        this.initialMeasurementsCacheApplied = true
+        this.pendingInitialLanes = null
         // Force min = 0 on the rebuild
         this.pendingMin = null
       }
 
-      // Don't restore from initialMeasurementsCache during lane changes
-      // as it contains stale lane assignments from the previous lane count
-      if (
-        !this.initialMeasurementsCacheApplied &&
-        this.measurementsCache.length === 0 &&
-        !this.lanesSettling
-      ) {
-        if (count > 0) {
-          this.initialMeasurementsCacheApplied = true
-        }
-        this.measurementsCache = this.options.initialMeasurementsCache
-        this.measurementsCache.forEach((item) => {
-          this.itemSizeCache.set(item.key, item.size)
+      const restoreInitialLanes = (items: Array<VirtualItem<TKey>>) => {
+        if (lanes <= 1) return
+        items.forEach((item) => {
           // Keep the item's lane too: in 'estimate' mode it was picked before
           // this size was known. Skip the 'estimate' first row, which always
           // fills lanes in order, and lanes that don't fit this list or lane
           // count.
           if (
-            lanes > 1 &&
             (laneAssignmentMode === 'measured' || item.index >= lanes) &&
             item.index < count &&
             Number.isInteger(item.lane) &&
@@ -2253,6 +2246,33 @@ export class Virtualizer<
             )
           }
         })
+      }
+
+      // Don't restore from initialMeasurementsCache during lane changes
+      // as it contains stale lane assignments from the previous lane count
+      if (
+        !this.initialMeasurementsCacheApplied &&
+        this.measurementsCache.length === 0 &&
+        !this.lanesSettling
+      ) {
+        this.initialMeasurementsCacheApplied = true
+        this.measurementsCache = this.options.initialMeasurementsCache
+        this.measurementsCache.forEach((item) => {
+          this.itemSizeCache.set(item.key, item.size)
+        })
+        if (count > 0) {
+          restoreInitialLanes(this.measurementsCache)
+        } else if (lanes > 1 && this.measurementsCache.length > 0) {
+          this.pendingInitialLanes = this.measurementsCache.slice()
+        }
+      } else if (
+        count > 0 &&
+        this.pendingInitialLanes !== null &&
+        !this.lanesSettling
+      ) {
+        const pending = this.pendingInitialLanes
+        this.pendingInitialLanes = null
+        restoreInitialLanes(pending)
       }
 
       // During lanes settling, ignore pendingMin to prevent repositioning
@@ -3782,9 +3802,7 @@ export class Virtualizer<
     if (!keepMeasured) {
       this.itemSizeCache.clear()
       this.laneAssignments.clear() // Clear lane cache for full re-layout
-      if (this.options.enabled) {
-        this.initialMeasurementsCacheApplied = true
-      }
+      this.pendingInitialLanes = null
     }
     this.itemSizeCacheVersion++
     this.notify(false)
