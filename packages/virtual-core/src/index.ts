@@ -215,12 +215,18 @@ export const observeWindowRect = (
     return
   }
 
-  let lastRect = getWindowRect(element)
-  cb(lastRect)
+  let lastWidth: number
+  let lastHeight: number
+  const notify = (next: Rect) => {
+    lastWidth = next.width
+    lastHeight = next.height
+    cb(next)
+  }
+
+  notify(getWindowRect(element))
 
   const handler = () => {
-    lastRect = getWindowRect(element)
-    cb(lastRect)
+    notify(getWindowRect(element))
   }
 
   const visualViewport =
@@ -230,11 +236,10 @@ export const observeWindowRect = (
       : null
   const onVisualViewportResize = () => {
     const next = getWindowRect(element)
-    if (next.width === lastRect.width && next.height === lastRect.height) {
+    if (next.width === lastWidth && next.height === lastHeight) {
       return
     }
-    lastRect = next
-    cb(next)
+    notify(next)
   }
 
   element.addEventListener('resize', handler, addEventListenerOptions)

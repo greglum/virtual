@@ -1015,6 +1015,61 @@ test('observeWindowRect: deduplicates direct observer callbacks independently of
   expect(cb).toHaveBeenLastCalledWith({ width: 884, height: 684 })
 
   cleanup?.()
+
+  // A callback that mutates the received rect object must not corrupt deduplication.
+  const mutating = createMockWindow({
+    innerWidth: 800,
+    innerHeight: 600,
+    clientWidth: 800,
+    clientHeight: 600,
+    withVisualViewport: true,
+  })
+  const mutatingCb = vi.fn((rect: { width: number; height: number }) => {
+    rect.height -= 56
+  })
+  const cleanupMutating = observeWindowRect(
+    makeObserveInstance(mutating.win) as any,
+    mutatingCb,
+  )
+  mutatingCb.mockClear()
+
+  // Pinch-zoom leaves layout rect unchanged -> 0 callbacks despite mutation.
+  mutating.dispatchVisualViewport('resize')
+  mutating.dispatchVisualViewport('resize')
+  mutating.dispatchVisualViewport('resize')
+  expect(mutatingCb).not.toHaveBeenCalled()
+
+  // Normal window resize + visualViewport resize -> 1 callback despite mutation.
+  mutating.win.innerWidth = 900
+  mutating.win.innerHeight = 700
+  mutating.docEl.clientWidth = 900
+  mutating.docEl.clientHeight = 700
+  mutating.dispatch('resize')
+  mutating.dispatchVisualViewport('resize')
+  expect(mutatingCb).toHaveBeenCalledTimes(1)
+
+  // Subtracting 16px inside cb must not suppress a genuine 16px scrollbar inset.
+  const scrollbarMutating = createMockWindow({
+    innerWidth: 800,
+    innerHeight: 600,
+    clientWidth: 800,
+    clientHeight: 600,
+    withVisualViewport: true,
+  })
+  const sbCb = vi.fn((rect: { width: number; height: number }) => {
+    rect.height -= 16
+  })
+  const cleanupSb = observeWindowRect(
+    makeObserveInstance(scrollbarMutating.win) as any,
+    sbCb,
+  )
+  sbCb.mockClear()
+  scrollbarMutating.docEl.clientHeight = 584
+  scrollbarMutating.dispatchVisualViewport('resize')
+  expect(sbCb).toHaveBeenCalledTimes(1)
+
+  cleanupMutating?.()
+  cleanupSb?.()
 })
 
 test.each([
