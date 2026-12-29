@@ -718,11 +718,41 @@ test('setOptions skips edge-key probe on partial updates without a defined count
   expect(() =>
     controller.setOptions({ count: undefined, getItemKey }),
   ).not.toThrow()
+
+  // Inherited and non-enumerable `count` properties are ignored by applyOptions
+  // and must not trigger the edge-key probe either.
+  let inheritedGetterReads = 0
+  class InheritedCountOptions {
+    get count() {
+      inheritedGetterReads++
+      return items.length
+    }
+    getItemKey = getItemKey
+  }
+  expect(() => controller.setOptions(new InheritedCountOptions())).not.toThrow()
+  expect(inheritedGetterReads).toBe(0)
+
+  const nonEnumCount = { getItemKey }
+  Object.defineProperty(nonEnumCount, 'count', {
+    value: items.length,
+    enumerable: false,
+  })
+  expect(() => controller.setOptions(nonEnumCount)).not.toThrow()
   expect(tracker.requestUpdateCount).toBe(beforePartial)
 
   controller.setOptions({ count: items.length })
   expect(controller.getVirtualizer().options.count).toBe(1)
   expect(tracker.requestUpdateCount).toBe(beforePartial + 1)
+
+  // An own enumerable `count` getter is read once, matching applyOptions.
+  let ownGetterReads = 0
+  controller.setOptions({
+    get count() {
+      ownGetterReads++
+      return items.length
+    },
+  })
+  expect(ownGetterReads).toBe(1)
 
   controller.hostDisconnected()
 })

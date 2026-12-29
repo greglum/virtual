@@ -56,10 +56,8 @@ class VirtualizerControllerBase<
   public setOptions(
     options: Partial<VirtualizerOptions<TScrollElement, TItemElement, TKey>>,
   ) {
-    if (
-      !this.applyOptions(options) &&
-      !(options.count !== undefined && this.edgeKeysChanged())
-    ) {
+    const { changed, hasCount } = this.applyOptions(options)
+    if (!changed && !(hasCount && this.edgeKeysChanged())) {
       return
     }
 
@@ -105,7 +103,8 @@ class VirtualizerControllerBase<
     if (
       !enabled ||
       anchorTo !== 'end' ||
-      this.virtualizer.scrollElement === null
+      this.virtualizer.scrollElement === null ||
+      count !== this.options.count
     ) {
       return false
     }
@@ -124,17 +123,20 @@ class VirtualizerControllerBase<
 
   private applyOptions(
     partial: Partial<VirtualizerOptions<TScrollElement, TItemElement, TKey>>,
-  ): boolean {
+  ): { changed: boolean; hasCount: boolean } {
     const next: VirtualizerOptions<TScrollElement, TItemElement, TKey> = {
       ...this.options,
     }
     let changed = false
+    let hasCount = false
 
     for (const key in partial) {
       if (!Object.prototype.hasOwnProperty.call(partial, key)) continue
 
       const value = partial[key as keyof typeof partial]
       if (value === undefined) continue
+
+      if (key === 'count') hasCount = true
 
       if (!Object.is(next[key as keyof typeof next], value)) {
         changed = true
@@ -143,7 +145,7 @@ class VirtualizerControllerBase<
     }
 
     if (changed) this.options = next
-    return changed
+    return { changed, hasCount }
   }
 
   private resolveOptions(
