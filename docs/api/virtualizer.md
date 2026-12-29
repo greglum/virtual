@@ -524,7 +524,7 @@ initialMeasurementsCache: Array<VirtualItem>
 
 A previously-captured snapshot of measured item sizes (from `takeSnapshot()`) to seed the virtualizer with on mount. Useful for restoring scroll position after navigation: persist the result of `takeSnapshot()` (plus the current `scrollOffset`) in your route state, then pass them back as `initialMeasurementsCache` and `initialOffset` to land users at the same position without re-measuring everything from scratch.
 
-Items not present in the cache fall back to `estimateSize`; items present have their measured `size` restored. The cache is consumed only once, on the first `getMeasurements()` call after mount.
+Items not present in the cache fall back to `estimateSize`; items present have their measured `size` (and, when `lanes > 1`, their `lane`) restored. The cache is consumed once, on the first non-empty `getMeasurements()` call after mount.
 
 ### `useAnimationFrameWithResizeObserver`
 

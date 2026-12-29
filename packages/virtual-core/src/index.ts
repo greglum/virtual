@@ -576,9 +576,11 @@ export class Virtualizer<
   private prevLanes: number | undefined = undefined
   private lanesChangedFlag = false
   private lanesSettling = false
-  // Whether `initialMeasurementsCache` has seeded `itemSizeCache`. It is
-  // read once: a list that empties and refills keeps the sizes measured
-  // since, rather than going back to the snapshot's. `enabled: false`
+  // Whether `initialMeasurementsCache` has finished seeding sizes and lanes.
+  // It is marked applied once applied with `count > 0` (or cleared by a lane
+  // change or full `measure()`): a list that starts empty at `count: 0` can
+  // still restore multi-lane assignments when items arrive, while a list that
+  // empties and refills keeps the sizes measured since mount. `enabled: false`
   // resets it along with the sizes.
   private initialMeasurementsCacheApplied = false
   private pendingScrollAnchor: PendingScrollAnchor | null = null
@@ -2214,6 +2216,7 @@ export class Virtualizer<
         this._singleLaneMeasurements = null
         this.itemSizeCache.clear()
         this.laneAssignments.clear() // Clear lane cache for new lane count
+        this.initialMeasurementsCacheApplied = true
         // Force min = 0 on the rebuild
         this.pendingMin = null
       }
@@ -2225,7 +2228,9 @@ export class Virtualizer<
         this.measurementsCache.length === 0 &&
         !this.lanesSettling
       ) {
-        this.initialMeasurementsCacheApplied = true
+        if (count > 0) {
+          this.initialMeasurementsCacheApplied = true
+        }
         this.measurementsCache = this.options.initialMeasurementsCache
         this.measurementsCache.forEach((item) => {
           this.itemSizeCache.set(item.key, item.size)
@@ -3777,6 +3782,9 @@ export class Virtualizer<
     if (!keepMeasured) {
       this.itemSizeCache.clear()
       this.laneAssignments.clear() // Clear lane cache for full re-layout
+      if (this.options.enabled) {
+        this.initialMeasurementsCacheApplied = true
+      }
     }
     this.itemSizeCacheVersion++
     this.notify(false)

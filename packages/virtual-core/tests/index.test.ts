@@ -4,7 +4,7 @@ import {
   observeElementOffset,
   observeElementRect,
 } from '../src/index'
-import type { VirtualItem } from '../src/index'
+import type { VirtualItem, VirtualizerOptions } from '../src/index'
 
 test('should export the Virtualizer class', () => {
   expect(Virtualizer).toBeDefined()
@@ -828,6 +828,151 @@ test('initialMeasurementsCache: an emptied and refilled list keeps sizes measure
   v.setOptions({ ...v.options, count: 20 })
 
   expect(v['getMeasurements']()[0]!.size).toBe(120)
+})
+
+test('initialMeasurementsCache: restores multi-lane assignments when count starts at 0', () => {
+  for (const laneAssignmentMode of ['estimate', 'measured'] as const) {
+    const keys = Array.from({ length: 12 }, (_, i) => `item-${i}`)
+    const makeOpts = (
+      count: number,
+      initialMeasurementsCache: Array<VirtualItem<string>> = [],
+      extra?: Partial<VirtualizerOptions<HTMLDivElement, Element, string>>,
+    ): VirtualizerOptions<HTMLDivElement, Element, string> => ({
+      count,
+      lanes: 3,
+      laneAssignmentMode,
+      estimateSize: () => 50,
+      getItemKey: (i) => {
+        if (i >= count) throw new Error(`out of bounds key ${i}`)
+        return keys[i]!
+      },
+      initialMeasurementsCache,
+      getScrollElement: () => null,
+      scrollToFn: vi.fn(),
+      observeElementRect: vi.fn(),
+      observeElementOffset: vi.fn(),
+      ...extra,
+    })
+
+    const v1 = new Virtualizer(makeOpts(12))
+    v1['getMeasurements']()
+    if (laneAssignmentMode === 'measured') {
+      // Lock lanes at uniform size first, then expand item 0 so later items
+      // stay in lane 0 even though lane 0 is now tallest.
+      for (let i = 0; i < 12; i++) v1.resizeItem(i, 50)
+      v1.resizeItem(0, 260)
+    } else {
+      for (let i = 0; i < 12; i++) v1.resizeItem(i, i === 0 ? 260 : 50 + i * 7)
+    }
+    const before = v1['getMeasurements']()
+    const snapshot = v1.takeSnapshot()
+
+    // Remount with count: 0 across multiple empty renders before data arrives.
+    const v2 = new Virtualizer(makeOpts(0, snapshot))
+    expect(v2['getMeasurements']()).toEqual([])
+    v2.setOptions(makeOpts(0, snapshot, { paddingStart: 0 }))
+    expect(v2['getMeasurements']()).toEqual([])
+
+    v2.setOptions(makeOpts(12, snapshot))
+    expect(v2['getMeasurements']()).toEqual(before)
+
+    // Once applied with items, emptying and refilling keeps newly measured
+    // sizes (#1391) rather than re-applying the snapshot.
+    v2.resizeItem(0, 310)
+    v2.setOptions(makeOpts(0, snapshot))
+    expect(v2['getMeasurements']()).toEqual([])
+    v2.setOptions(makeOpts(12, snapshot))
+    expect(v2['getMeasurements']()[0]!.size).toBe(310)
+  }
+})
+
+test('initialMeasurementsCache: empty-count edge cases (measure, lane change, omitted cache, enabled, partial load)', () => {
+  const makeOpts = (
+    count: number,
+    lanes: number,
+    initialMeasurementsCache?: Array<VirtualItem>,
+    extra?: Partial<VirtualizerOptions<HTMLDivElement, Element>>,
+  ): VirtualizerOptions<HTMLDivElement, Element> => ({
+    count,
+    lanes,
+    estimateSize: () => 50,
+    ...(initialMeasurementsCache !== undefined
+      ? { initialMeasurementsCache }
+      : {}),
+    getScrollElement: () => null,
+    scrollToFn: vi.fn(),
+    observeElementRect: vi.fn(),
+    observeElementOffset: vi.fn(),
+    ...extra,
+  })
+
+  // Capture a 3-lane snapshot where item 0 is tall enough to change lane order.
+  const src = new Virtualizer(makeOpts(9, 3, []))
+  src['getMeasurements']()
+  for (let i = 0; i < 9; i++) src.resizeItem(i, i === 0 ? 240 : 50 + i * 5)
+  const before3 = src['getMeasurements']()
+  const snap3 = src.takeSnapshot()
+
+  // 1. Explicit measure() while count === 0 discards the snapshot.
+  const afterMeasure = new Virtualizer(makeOpts(0, 3, snap3))
+  afterMeasure['getMeasurements']()
+  afterMeasure.measure()
+  afterMeasure.setOptions(makeOpts(9, 3, snap3))
+  expect(afterMeasure['getMeasurements']()[0]!.size).toBe(50)
+
+  // 2. measure({ keepMeasured: true }) while count === 0 keeps snapshot sizes and lanes.
+  const afterKeep = new Virtualizer(makeOpts(0, 3, snap3))
+  afterKeep['getMeasurements']()
+  afterKeep.measure({ keepMeasured: true })
+  afterKeep.setOptions(makeOpts(9, 3, snap3))
+  expect(afterKeep['getMeasurements']()).toEqual(before3)
+
+  // 3. Single-lane caller that passes initialMeasurementsCache only on mount (count: 0)
+  //    and omits it on later setOptions still keeps cached sizes.
+  const singleSnap = [
+    { index: 0, key: 0, start: 0, size: 120, end: 120, lane: 0 },
+  ]
+  const omitLater = new Virtualizer(makeOpts(0, 1, singleSnap))
+  omitLater['getMeasurements']()
+  omitLater.setOptions(makeOpts(5, 1))
+  expect(omitLater['getMeasurements']()[0]!.size).toBe(120)
+
+  // 4. Changing lanes while count === 0 clears and does not re-apply stale snapshot.
+  const laneChanged = new Virtualizer(makeOpts(0, 3, snap3))
+  laneChanged['getMeasurements']()
+  laneChanged.setOptions(makeOpts(0, 2, snap3))
+  laneChanged['getMeasurements']()
+  laneChanged.setOptions(makeOpts(9, 2, snap3))
+  expect(laneChanged['getMeasurements']()[0]!.size).toBe(50)
+
+  // 5. Remounting a 3-lane snapshot into 2 lanes at count: 0 -> 9 matches direct mount.
+  const direct2 = new Virtualizer(makeOpts(9, 2, snap3))
+  const async2 = new Virtualizer(makeOpts(0, 2, snap3))
+  async2['getMeasurements']()
+  async2.setOptions(makeOpts(9, 2, snap3))
+  expect(async2['getMeasurements']()).toEqual(direct2['getMeasurements']())
+
+  // 6. enabled: false -> true with count: 0 -> 9 restores sizes and lanes.
+  const toggled = new Virtualizer(makeOpts(0, 3, snap3, { enabled: false }))
+  expect(toggled['getMeasurements']()).toEqual([])
+  toggled.setOptions(makeOpts(0, 3, snap3, { enabled: true }))
+  expect(toggled['getMeasurements']()).toEqual([])
+  toggled.setOptions(makeOpts(9, 3, snap3, { enabled: true }))
+  expect(toggled['getMeasurements']()).toEqual(before3)
+
+  // 7. Partial load (count: 0 -> 5 -> 9) matches direct mount (count: 5 -> 9).
+  const directPartial = new Virtualizer(makeOpts(5, 3, snap3))
+  directPartial['getMeasurements']()
+  directPartial.setOptions(makeOpts(9, 3, snap3))
+
+  const asyncPartial = new Virtualizer(makeOpts(0, 3, snap3))
+  asyncPartial['getMeasurements']()
+  asyncPartial.setOptions(makeOpts(5, 3, snap3))
+  asyncPartial['getMeasurements']()
+  asyncPartial.setOptions(makeOpts(9, 3, snap3))
+  expect(asyncPartial['getMeasurements']()).toEqual(
+    directPartial['getMeasurements'](),
+  )
 })
 
 test('setOptions: explicit value overrides default', () => {
