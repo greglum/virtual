@@ -176,6 +176,23 @@ const addEventListenerOptions = {
   passive: true,
 }
 
+const getWindowRect = (win: Window): Rect => {
+  const doc = win.document as Document | undefined
+  const root = doc?.compatMode === 'BackCompat' ? null : doc?.documentElement
+  const clientWidth = root?.clientWidth ?? 0
+  const clientHeight = root?.clientHeight ?? 0
+  return {
+    width:
+      clientWidth > 0 && clientWidth < win.innerWidth
+        ? clientWidth
+        : win.innerWidth,
+    height:
+      clientHeight > 0 && clientHeight < win.innerHeight
+        ? clientHeight
+        : win.innerHeight,
+  }
+}
+
 export const observeWindowRect = (
   instance: Virtualizer<Window, any, any>,
   cb: (rect: Rect) => void,
@@ -186,14 +203,32 @@ export const observeWindowRect = (
   }
 
   const handler = () => {
-    cb({ width: element.innerWidth, height: element.innerHeight })
+    cb(getWindowRect(element))
   }
   handler()
 
+  const visualViewport = element.visualViewport
+  const onVisualViewportResize = () => {
+    const next = getWindowRect(element)
+    if (
+      instance.scrollRect?.width === next.width &&
+      instance.scrollRect?.height === next.height
+    ) {
+      return
+    }
+    cb(next)
+  }
+
   element.addEventListener('resize', handler, addEventListenerOptions)
+  visualViewport?.addEventListener(
+    'resize',
+    onVisualViewportResize,
+    addEventListenerOptions,
+  )
 
   return () => {
     element.removeEventListener('resize', handler)
+    visualViewport?.removeEventListener('resize', onVisualViewportResize)
   }
 }
 
@@ -3017,9 +3052,10 @@ export class Virtualizer<
     }
     if ('document' in el) {
       const doc = el.document.documentElement
+      const viewport = getWindowRect(el)
       return this.options.horizontal
-        ? doc.scrollWidth - el.innerWidth
-        : doc.scrollHeight - el.innerHeight
+        ? doc.scrollWidth - viewport.width
+        : doc.scrollHeight - viewport.height
     }
     return null
   }
