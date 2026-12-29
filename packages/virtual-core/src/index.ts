@@ -560,7 +560,9 @@ export class Virtualizer<
   itemSizeCache = new Map<TKey, number>()
   private elementKeys = new WeakMap<TItemElement, TKey>()
   private itemSizeCacheVersion = 0
-  private builtMeasurementOptions: object | null = null
+  private builtMeasurementOptions: {
+    laneAssignmentMode: LaneAssignmentMode
+  } | null = null
   private builtItemSizeCacheVersion = -1
   private pendingResizes: Array<{
     index: number
@@ -2180,6 +2182,8 @@ export class Virtualizer<
         )
           ? this.pendingResizes
           : null
+      const prevLaneAssignmentMode =
+        this.builtMeasurementOptions?.laneAssignmentMode
       this.builtMeasurementOptions = measurementOptions
       this.builtItemSizeCacheVersion = itemSizeCacheVersion
       this.pendingResizes = []
@@ -2191,6 +2195,14 @@ export class Virtualizer<
         this.laneAssignments.clear()
         this.initialMeasurementsCacheApplied = false
         return []
+      }
+
+      if (
+        prevLaneAssignmentMode !== undefined &&
+        prevLaneAssignmentMode !== laneAssignmentMode
+      ) {
+        this.laneAssignments.clear()
+        this.pendingMin = null
       }
 
       // Clean up stale lane cache entries when count decreases. 'measured'
