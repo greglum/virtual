@@ -660,3 +660,64 @@ test('Lit willUpdate applies ring-buffer updates without looping on no-op update
   await elementUpdated(el)
   expect(el.updateCount).toBe(updatesBeforeNoop + 1)
 })
+
+test('setOptions treats NaN edge keys as equal and preserves signed-zero equality', () => {
+  const tracker = createHost()
+  const scrollEl = document.createElement('div')
+  let keyVal = Number.NaN
+  const controller = new VirtualizerController(tracker.host, {
+    count: 1,
+    anchorTo: 'end',
+    getScrollElement: () => scrollEl,
+    estimateSize: () => 50,
+    getItemKey: () => keyVal,
+  })
+  controller.hostConnected()
+  controller.getVirtualizer().getVirtualItems()
+  const beforeNaN = tracker.requestUpdateCount
+
+  controller.setOptions({ count: 1 })
+  expect(tracker.requestUpdateCount).toBe(beforeNaN)
+
+  // Signed zero: -0 and +0 are treated as equal (matching core's `===`).
+  keyVal = 0
+  controller.setOptions({ count: 1 })
+  expect(tracker.requestUpdateCount).toBe(beforeNaN + 1)
+  controller.getVirtualizer().getVirtualItems()
+  const beforeNegZero = tracker.requestUpdateCount
+
+  keyVal = -0
+  controller.setOptions({ count: 1 })
+  expect(tracker.requestUpdateCount).toBe(beforeNegZero)
+
+  controller.hostDisconnected()
+})
+
+test('setOptions skips edge-key probe on partial updates without a defined count or getItemKey', () => {
+  const tracker = createHost()
+  const scrollEl = document.createElement('div')
+  const items = [{ id: 'a' }, { id: 'b' }]
+  const controller = new VirtualizerController(tracker.host, {
+    count: items.length,
+    overscan: 2,
+    anchorTo: 'end',
+    getScrollElement: () => scrollEl,
+    estimateSize: () => 50,
+    getItemKey: (i) => items[i]!.id,
+  })
+  controller.hostConnected()
+  controller.getVirtualizer().getVirtualItems()
+  const beforePartial = tracker.requestUpdateCount
+
+  items.pop()
+  expect(() => controller.setOptions({})).not.toThrow()
+  expect(() => controller.setOptions({ count: undefined })).not.toThrow()
+  expect(() => controller.setOptions({ overscan: 2 })).not.toThrow()
+  expect(tracker.requestUpdateCount).toBe(beforePartial)
+
+  controller.setOptions({ count: items.length })
+  expect(controller.getVirtualizer().options.count).toBe(1)
+  expect(tracker.requestUpdateCount).toBe(beforePartial + 1)
+
+  controller.hostDisconnected()
+})

@@ -56,7 +56,15 @@ class VirtualizerControllerBase<
   public setOptions(
     options: Partial<VirtualizerOptions<TScrollElement, TItemElement, TKey>>,
   ) {
-    if (!this.applyOptions(options) && !this.edgeKeysChanged()) return
+    if (
+      !this.applyOptions(options) &&
+      !(
+        (options.count !== undefined || options.getItemKey !== undefined) &&
+        this.edgeKeysChanged()
+      )
+    ) {
+      return
+    }
 
     this.virtualizer.setOptions(this.resolveOptions(this.options))
     if (this.cleanup) this.virtualizer._willUpdate()
@@ -108,9 +116,12 @@ class VirtualizerControllerBase<
     const cache = this.virtualizer.measurementsCache
     if (count === 0 || cache.length !== count) return false
 
+    const sameKey = (a: unknown, b: unknown) =>
+      a === b || (Number.isNaN(a) && Number.isNaN(b))
+
     return (
-      getItemKey(0) !== cache[0]?.key ||
-      (count > 1 && getItemKey(count - 1) !== cache[count - 1]?.key)
+      !sameKey(getItemKey(0), cache[0]?.key) ||
+      (count > 1 && !sameKey(getItemKey(count - 1), cache[count - 1]?.key))
     )
   }
 
