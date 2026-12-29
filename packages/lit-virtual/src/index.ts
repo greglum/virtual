@@ -56,7 +56,7 @@ class VirtualizerControllerBase<
   public setOptions(
     options: Partial<VirtualizerOptions<TScrollElement, TItemElement, TKey>>,
   ) {
-    if (!this.applyOptions(options)) return
+    if (!this.applyOptions(options) && !this.edgeKeysChanged()) return
 
     this.virtualizer.setOptions(this.resolveOptions(this.options))
     if (this.cleanup) this.virtualizer._willUpdate()
@@ -90,6 +90,28 @@ class VirtualizerControllerBase<
     const cleanup = this.cleanup
     this.cleanup = undefined
     cleanup?.()
+  }
+
+  // Match virtual-core's end-anchored edge-key check so same-count list shifts
+  // (append-with-trim, prepend-with-trim, replacements) with a stable
+  // `getItemKey` reference reach core instead of short-circuiting.
+  private edgeKeysChanged(): boolean {
+    const { anchorTo, count, enabled, getItemKey } = this.virtualizer.options
+    if (
+      !enabled ||
+      anchorTo !== 'end' ||
+      this.virtualizer.scrollElement === null
+    ) {
+      return false
+    }
+
+    const cache = this.virtualizer.measurementsCache
+    if (count === 0 || cache.length !== count) return false
+
+    return (
+      getItemKey(0) !== cache[0]?.key ||
+      (count > 1 && getItemKey(count - 1) !== cache[count - 1]?.key)
+    )
   }
 
   private applyOptions(

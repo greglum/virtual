@@ -1,7 +1,8 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { elementUpdated, fixture, html } from '@open-wc/testing'
 import { LitElement, type PropertyValues } from 'lit'
 import { customElement, property } from 'lit/decorators.js'
+import { createRef, ref, type Ref } from 'lit/directives/ref.js'
 import type { ReactiveControllerHost } from 'lit'
 import {
   VirtualizerController,
@@ -285,4 +286,377 @@ test('setOptions from willUpdate does not schedule an extra update', async () =>
   expect(
     el.shadowRoot!.querySelector('[data-testid="total"]')?.textContent,
   ).toBe('1500')
+})
+
+function createMountedEndAnchoredController(
+  initialItems: Array<{ id: string }>,
+  options: {
+    offset?: number
+    followOnAppend?: boolean
+    viewportHeight?: number
+  } = {},
+) {
+  const { offset = 0, followOnAppend = false, viewportHeight = 300 } = options
+  const harness = createHost()
+  let items = initialItems
+  const getItemKey = (index: number) => items[index]!.id
+  const scrollEl = document.createElement('div')
+  const scrollToFn = vi.fn()
+  let currentOffset = offset
+
+  Object.defineProperties(scrollEl, {
+    clientHeight: { configurable: true, value: viewportHeight },
+    scrollHeight: {
+      configurable: true,
+      get: () => controller.getVirtualizer().getTotalSize(),
+    },
+    scrollTop: {
+      configurable: true,
+      get: () => currentOffset,
+      set: (value: number) => {
+        currentOffset = value
+      },
+    },
+  })
+
+  const controller = new VirtualizerController<HTMLDivElement, Element, string>(
+    harness.host,
+    {
+      count: items.length,
+      estimateSize: () => 50,
+      getScrollElement: () => scrollEl,
+      getItemKey,
+      anchorTo: 'end',
+      followOnAppend,
+      observeElementRect: (_instance, cb) => {
+        cb({ width: 400, height: viewportHeight })
+      },
+      observeElementOffset: (_instance, cb) => {
+        cb(currentOffset, false)
+      },
+      scrollToFn: (nextOffset, scrollOptions, instance) => {
+        currentOffset = nextOffset + (scrollOptions.adjustments ?? 0)
+        scrollToFn(nextOffset, scrollOptions, instance)
+      },
+    },
+  )
+
+  controller.hostConnected()
+  const virtualizer = controller.getVirtualizer()
+  virtualizer.getVirtualItems()
+
+  return {
+    harness,
+    controller,
+    virtualizer,
+    getItemKey,
+    scrollToFn,
+    setItems(nextItems: Array<{ id: string }>) {
+      items = nextItems
+    },
+  }
+}
+
+test('setOptions updates same-count ring-buffer append-with-trim when option references stay equal', () => {
+  const initial = Array.from({ length: 20 }, (_, i) => ({ id: `m-${i}` }))
+  const { harness, controller, virtualizer, getItemKey, scrollToFn, setItems } =
+    createMountedEndAnchoredController(initial, {
+      offset: 700,
+      followOnAppend: true,
+    })
+
+  virtualizer.resizeItem(0, 100)
+  expect(virtualizer.getTotalSize()).toBe(1050)
+  virtualizer.scrollOffset = 750
+  scrollToFn.mockClear()
+
+  setItems([...initial.slice(1), { id: 'm-20' }])
+  controller.setOptions({ count: 20, getItemKey })
+
+  expect(virtualizer.getTotalSize()).toBe(1000)
+  expect(virtualizer.measurementsCache[0]?.key).toBe('m-1')
+  expect(virtualizer.measurementsCache[19]?.key).toBe('m-20')
+  expect(scrollToFn).toHaveBeenCalled()
+
+  // Calling setOptions again with unchanged items must remain a no-op.
+  const updatesAfterChange = harness.requestUpdateCount
+  controller.setOptions({ count: 20, getItemKey })
+  expect(harness.requestUpdateCount).toBe(updatesAfterChange)
+
+  controller.hostDisconnected()
+})
+
+test('setOptions anchors same-count prepend-with-trim when option references stay equal', () => {
+  const initial = Array.from({ length: 20 }, (_, i) => ({ id: `m-${i}` }))
+  const { controller, virtualizer, getItemKey, scrollToFn, setItems } =
+    createMountedEndAnchoredController(initial, {
+      offset: 400,
+      followOnAppend: true,
+    })
+
+  scrollToFn.mockClear()
+  setItems([
+    { id: 'p-1' },
+    { id: 'p-2' },
+    { id: 'p-3' },
+    ...initial.slice(0, 17),
+  ])
+  controller.setOptions({ count: 20, getItemKey })
+
+  expect(virtualizer.measurementsCache[0]?.key).toBe('p-1')
+  expect(virtualizer.measurementsCache[19]?.key).toBe('m-16')
+  expect(virtualizer.scrollOffset).toBe(550)
+  expect(scrollToFn).toHaveBeenCalledWith(550, expect.any(Object), virtualizer)
+
+  controller.hostDisconnected()
+})
+
+test('setOptions detects single-edge and single-item key changes', () => {
+  const { controller, virtualizer, getItemKey, setItems } =
+    createMountedEndAnchoredController([{ id: 'a' }, { id: 'b' }, { id: 'c' }])
+
+  // Only index 0 changes.
+  setItems([{ id: 'x' }, { id: 'b' }, { id: 'c' }])
+  controller.setOptions({ count: 3, getItemKey })
+  expect(virtualizer.measurementsCache[0]?.key).toBe('x')
+
+  // Only index count - 1 changes.
+  setItems([{ id: 'x' }, { id: 'b' }, { id: 'z' }])
+  controller.setOptions({ count: 3, getItemKey })
+  expect(virtualizer.measurementsCache[2]?.key).toBe('z')
+
+  // Single-item list key replacement.
+  setItems([{ id: 'only-1' }])
+  controller.setOptions({ count: 1, getItemKey })
+  virtualizer.getVirtualItems()
+  expect(virtualizer.measurementsCache[0]?.key).toBe('only-1')
+
+  setItems([{ id: 'only-2' }])
+  controller.setOptions({ count: 1, getItemKey })
+  expect(virtualizer.measurementsCache[0]?.key).toBe('only-2')
+
+  controller.hostDisconnected()
+})
+
+test('WindowVirtualizerController.setOptions detects same-count edge key changes', () => {
+  const harness = createHost()
+  let items = Array.from({ length: 10 }, (_, i) => ({ id: `w-${i}` }))
+  const getItemKey = (index: number) => items[index]!.id
+  const controller = new WindowVirtualizerController<Element, string>(
+    harness.host,
+    {
+      count: items.length,
+      estimateSize: () => 50,
+      getItemKey,
+      anchorTo: 'end',
+    },
+  )
+
+  controller.hostConnected()
+  const virtualizer = controller.getVirtualizer()
+  virtualizer.getVirtualItems()
+  virtualizer.resizeItem(0, 120)
+  expect(virtualizer.getTotalSize()).toBe(570)
+
+  items = [...items.slice(1), { id: 'w-10' }]
+  controller.setOptions({ count: 10, getItemKey })
+
+  expect(virtualizer.measurementsCache[0]?.key).toBe('w-1')
+  expect(virtualizer.measurementsCache[9]?.key).toBe('w-10')
+  expect(virtualizer.getTotalSize()).toBe(500)
+
+  const updatesAfterChange = harness.requestUpdateCount
+  controller.setOptions({ count: 10, getItemKey })
+  expect(harness.requestUpdateCount).toBe(updatesAfterChange)
+
+  controller.hostDisconnected()
+})
+
+test('setOptions skips edge key checks when empty, disabled, unmounted, or unmeasured', () => {
+  const harness = createHost()
+  let items: Array<{ id: string }> = []
+  const getItemKey = vi.fn((index: number) => {
+    const item = items[index]
+    if (!item) throw new Error(`out of bounds: ${index}`)
+    return item.id
+  })
+
+  const scrollEl = document.createElement('div')
+  const controller = new VirtualizerController<HTMLDivElement, Element, string>(
+    harness.host,
+    {
+      count: 0,
+      estimateSize: () => 50,
+      getScrollElement: () => scrollEl,
+      getItemKey,
+      anchorTo: 'end',
+      observeElementRect: (_instance, cb) => {
+        cb({ width: 400, height: 300 })
+      },
+      observeElementOffset: (_instance, cb) => {
+        cb(0, false)
+      },
+    },
+  )
+
+  controller.hostConnected()
+  const virtualizer = controller.getVirtualizer()
+
+  // Empty list: must not call getItemKey(0) or getItemKey(-1) and must not update.
+  getItemKey.mockClear()
+  const beforeEmpty = harness.requestUpdateCount
+  expect(() => controller.setOptions({ count: 0, getItemKey })).not.toThrow()
+  expect(getItemKey).not.toHaveBeenCalled()
+  expect(harness.requestUpdateCount).toBe(beforeEmpty)
+
+  // Before first getMeasurements() populates cache for new count: no extra update.
+  items = [{ id: 'a' }, { id: 'b' }]
+  controller.setOptions({ count: 2, getItemKey })
+  const beforeMeasure = harness.requestUpdateCount
+  controller.setOptions({ count: 2, getItemKey })
+  expect(harness.requestUpdateCount).toBe(beforeMeasure)
+
+  // Populate measurements, then disable: unchanged options must not request updates.
+  virtualizer.getVirtualItems()
+  controller.setOptions({ enabled: false })
+  items = [{ id: 'b' }, { id: 'c' }]
+  const beforeDisabled = harness.requestUpdateCount
+  controller.setOptions({ count: 2, getItemKey })
+  expect(harness.requestUpdateCount).toBe(beforeDisabled)
+
+  // Re-enable, measure, then disconnect (scrollElement becomes null): no updates.
+  controller.setOptions({ enabled: true })
+  virtualizer.getVirtualItems()
+  controller.hostDisconnected()
+  items = [{ id: 'c' }, { id: 'd' }]
+  const beforeDetached = harness.requestUpdateCount
+  controller.setOptions({ count: 2, getItemKey })
+  expect(harness.requestUpdateCount).toBe(beforeDetached)
+})
+
+test('setOptions with default anchorTo:start does not loop on repeated identical calls', () => {
+  const harness = createHost()
+  let items = [{ id: 'a' }, { id: 'b' }]
+  const getItemKey = (index: number) => items[index]!.id
+  const scrollEl = document.createElement('div')
+  const controller = new VirtualizerController<HTMLDivElement, Element, string>(
+    harness.host,
+    {
+      count: 2,
+      estimateSize: () => 50,
+      getScrollElement: () => scrollEl,
+      getItemKey,
+      observeElementRect: (_instance, cb) => {
+        cb({ width: 400, height: 300 })
+      },
+      observeElementOffset: (_instance, cb) => {
+        cb(0, false)
+      },
+    },
+  )
+
+  controller.hostConnected()
+  controller.getVirtualizer().getVirtualItems()
+  items = [{ id: 'b' }, { id: 'c' }]
+
+  const before = harness.requestUpdateCount
+  controller.setOptions({ count: 2, getItemKey })
+  expect(harness.requestUpdateCount).toBe(before)
+
+  controller.hostDisconnected()
+})
+
+@customElement('test-ring-buffer-list')
+class RingBufferList extends LitElement {
+  @property({ attribute: false })
+  messages: Array<{ id: string }> = Array.from({ length: 10 }, (_, i) => ({
+    id: `m-${i}`,
+  }))
+
+  @property({ type: String })
+  label = 'initial'
+
+  scrollElementRef: Ref<HTMLDivElement> = createRef()
+
+  getItemKey = (index: number) => this.messages[index]!.id
+
+  virtualizerController: VirtualizerController<HTMLDivElement, Element, string>
+
+  updateCount = 0
+
+  constructor() {
+    super()
+    this.virtualizerController = new VirtualizerController(this, {
+      getScrollElement: () => this.scrollElementRef.value ?? null,
+      count: this.messages.length,
+      estimateSize: () => 50,
+      getItemKey: this.getItemKey,
+      anchorTo: 'end',
+      followOnAppend: true,
+      observeElementRect: (_instance, cb) => {
+        cb({ width: 400, height: 200 })
+      },
+    })
+  }
+
+  protected willUpdate() {
+    this.virtualizerController.setOptions({
+      count: this.messages.length,
+      getItemKey: this.getItemKey,
+    })
+  }
+
+  protected updated() {
+    this.updateCount++
+  }
+
+  render() {
+    const virtualizer = this.virtualizerController.getVirtualizer()
+    return html`
+      <div ${ref(this.scrollElementRef)}>
+        <div data-testid="total">${virtualizer.getTotalSize()}</div>
+        <div data-testid="first-key">
+          ${virtualizer.measurementsCache[0]?.key ?? ''}
+        </div>
+        <div data-testid="label">${this.label}</div>
+      </div>
+    `
+  }
+}
+
+test('Lit willUpdate applies ring-buffer updates without looping on no-op updates', async () => {
+  const el = (await fixture(
+    html`<test-ring-buffer-list></test-ring-buffer-list>`,
+  )) as RingBufferList
+  await elementUpdated(el)
+  await elementUpdated(el)
+
+  const virtualizer = el.virtualizerController.getVirtualizer()
+  virtualizer.resizeItem(0, 100)
+  await elementUpdated(el)
+  expect(
+    el.shadowRoot!.querySelector('[data-testid="total"]')?.textContent,
+  ).toBe('550')
+
+  const updatesBeforeTrim = el.updateCount
+  el.messages = [...el.messages.slice(1), { id: 'm-10' }]
+  await elementUpdated(el)
+  await elementUpdated(el)
+
+  expect(
+    el.shadowRoot!.querySelector('[data-testid="total"]')?.textContent,
+  ).toBe('500')
+  expect(
+    el
+      .shadowRoot!.querySelector('[data-testid="first-key"]')
+      ?.textContent?.trim(),
+  ).toBe('m-1')
+  expect(el.updateCount).toBe(updatesBeforeTrim + 1)
+
+  // Unrelated property update with unchanged messages does not trigger extra updates.
+  const updatesBeforeNoop = el.updateCount
+  el.label = 'updated'
+  await elementUpdated(el)
+  await elementUpdated(el)
+  expect(el.updateCount).toBe(updatesBeforeNoop + 1)
 })
