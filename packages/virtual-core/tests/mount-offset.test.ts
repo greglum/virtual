@@ -9,7 +9,7 @@ import {
 // virtualizers can share one scroll element, and a mount write of the default
 // `initialOffset` sends the element back to the top.
 
-function makeScrollElement(scrollTop: number) {
+function makeScrollElement(scrollTop: number, scrollHeight = 5000) {
   const el = document.createElement('div')
   Object.defineProperty(el, 'scrollTop', {
     value: scrollTop,
@@ -21,7 +21,10 @@ function makeScrollElement(scrollTop: number) {
     writable: true,
     configurable: true,
   })
-  Object.defineProperty(el, 'scrollHeight', { value: 5000, configurable: true })
+  Object.defineProperty(el, 'scrollHeight', {
+    value: scrollHeight,
+    configurable: true,
+  })
   Object.defineProperty(el, 'clientHeight', { value: 400, configurable: true })
   document.body.appendChild(el)
   return el
@@ -31,7 +34,15 @@ function makeVirtualizer(
   getScrollElement: () => HTMLElement | null,
   initialOffset?: number | (() => number),
 ) {
-  const scrollToFn = vi.fn()
+  // Lands the write on the element, clamped to its range, like a browser.
+  const scrollToFn = vi.fn(
+    (offset: number, { adjustments = 0 }: { adjustments?: number }) => {
+      const el = getScrollElement()
+      if (el === null) return
+      const max = el.scrollHeight - el.clientHeight
+      el.scrollTop = Math.min(Math.max(offset + adjustments, 0), max)
+    },
+  )
   const v = new Virtualizer({
     count: 100,
     estimateSize: () => 50,
@@ -135,5 +146,279 @@ describe('attaching another scroll element', () => {
     v._willUpdate()
 
     expect(writes()).toEqual([1000, 0])
+  })
+})
+
+describe('reattaching the same element with an explicit initialOffset', () => {
+  // React StrictMode detaches and reattaches right after the mount. A router
+  // can scroll the element in between (Next.js resets the window to the top
+  // on navigation, #646).
+  test('adopts a position something else scrolled it to', () => {
+    const el = makeScrollElement(1000)
+    let attached: HTMLElement | null = el
+    const { v, writes } = makeVirtualizer(() => attached, 1000)
+    v.getVirtualItems()
+    v._willUpdate()
+    attached = null
+    v._willUpdate()
+    el.scrollTop = 0
+    attached = el
+    v._willUpdate()
+
+    expect(writes()).toEqual([1000, 0])
+    expect(v.getVirtualItems()[0]!.index).toBe(0)
+  })
+
+  test('writes the offset again when the element could not take it', () => {
+    // 400px of content in a 400px element: the first write clamps to 0.
+    const el = makeScrollElement(0, 400)
+    let attached: HTMLElement | null = el
+    const { v, writes } = makeVirtualizer(() => attached, 1000)
+    v.getVirtualItems()
+    v._willUpdate()
+    attached = null
+    v._willUpdate()
+    attached = el
+    v._willUpdate()
+
+    expect(writes()).toEqual([1000, 1000])
+  })
+
+  test('writes the offset again when the content grew while detached', () => {
+    const el = makeScrollElement(0, 400)
+    let attached: HTMLElement | null = el
+    const { v, writes } = makeVirtualizer(() => attached, 1000)
+    v.getVirtualItems()
+    v._willUpdate()
+    attached = null
+    v._willUpdate()
+    Object.defineProperty(el, 'scrollHeight', {
+      value: 5000,
+      configurable: true,
+    })
+    attached = el
+    v._willUpdate()
+
+    expect(writes()).toEqual([1000, 1000])
+  })
+
+  test('adopts a reset after the user scrolled on from the mount', () => {
+    const el = makeScrollElement(0)
+    let attached: HTMLElement | null = el
+    const { v, writes } = makeVirtualizer(() => attached, 0)
+    v.getVirtualItems()
+    v._willUpdate()
+    el.scrollTop = 1000
+    el.dispatchEvent(new Event('scroll'))
+    expect(v.scrollOffset).toBe(1000)
+    attached = null
+    v._willUpdate()
+    el.scrollTop = 0
+    attached = el
+    v._willUpdate()
+
+    expect(writes()).toEqual([0, 0])
+  })
+
+  test('keeps a correction the element clamped before its scroll event', () => {
+    // 1400px of content in a 400px element: the max is 1000.
+    const el = makeScrollElement(1000, 1400)
+    let attached: HTMLElement | null = el
+    const { v, writes } = makeVirtualizer(() => attached, 1000)
+    v.getVirtualItems()
+    v._willUpdate()
+    el.scrollTop = 900
+    el.dispatchEvent(new Event('scroll'))
+    // A row above the viewport grows by 200: the correction targets 1100,
+    // and the element clamps the write at its max, 1000, with no event yet.
+    v.resizeItem(0, 250)
+    expect(el.scrollTop).toBe(1000)
+    expect(v.scrollOffset).toBe(1100)
+    attached = null
+    v._willUpdate()
+    attached = el
+    v._willUpdate()
+
+    expect(writes().at(-1)).toBe(1100)
+  })
+
+  test('writes the offset again when the write had not landed yet', () => {
+    // An animated scrollToFn, or CSS `scroll-behavior: smooth` on the
+    // element: the element is still at 0 when the list detaches.
+    const el = makeScrollElement(0)
+    let attached: HTMLElement | null = el
+    const scrollToFn = vi.fn()
+    const v = new Virtualizer({
+      count: 100,
+      estimateSize: () => 50,
+      getScrollElement: () => attached,
+      scrollToFn,
+      observeElementRect,
+      observeElementOffset,
+      initialOffset: 500,
+    })
+    v.getVirtualItems()
+    v._willUpdate()
+    attached = null
+    v._willUpdate()
+    attached = el
+    v._willUpdate()
+
+    expect(scrollToFn.mock.calls.map((call) => call[0])).toEqual([500, 500])
+  })
+
+  test('keeps the offset when the element did not move', () => {
+    const el = makeScrollElement(1000)
+    let attached: HTMLElement | null = el
+    const { v, writes } = makeVirtualizer(() => attached, 1000)
+    v.getVirtualItems()
+    v._willUpdate()
+    attached = null
+    v._willUpdate()
+    attached = el
+    v._willUpdate()
+
+    expect(writes()).toEqual([1000, 1000])
+  })
+})
+
+describe('an attached element reset to 0 without a scroll event', () => {
+  // Browsers do this to a scroll element that moves in the DOM, as when React
+  // reorders keyed siblings. jsdom does not, so the tests set it.
+  function mountAt(offset: number, options = {}) {
+    const el = makeScrollElement(0)
+    const { v, writes } = makeVirtualizer(() => el)
+    v.setOptions({ ...v.options, ...options })
+    v._willUpdate()
+    el.scrollTop = offset
+    el.dispatchEvent(new Event('scroll'))
+    v.isScrolling = false
+    return { el, v, writes }
+  }
+  const setScrollHeight = (el: HTMLElement, value: number) =>
+    Object.defineProperty(el, 'scrollHeight', { value, configurable: true })
+
+  test('starts from 0 at the next update, without a write', () => {
+    const onChange = vi.fn()
+    const { el, v, writes } = mountAt(1000, { onChange })
+    expect(v.getVirtualItems()[0]!.index).toBeGreaterThan(10)
+    onChange.mockClear()
+
+    el.scrollTop = 0
+    v._willUpdate()
+
+    expect(v.scrollOffset).toBe(0)
+    expect(v.getVirtualItems()[0]!.index).toBe(0)
+    expect(onChange).toHaveBeenCalledTimes(1)
+    expect(writes()).toEqual([0])
+    expect(v['_lastSeenOffset']).toBe(0)
+  })
+
+  test('keeps the offset of an element clamped to a shorter list', () => {
+    // It ends up at its new max, and its scroll event reports that.
+    const { el, v } = mountAt(1000)
+    el.scrollTop = 600
+    setScrollHeight(el, 1000)
+    v._willUpdate()
+
+    expect(v.scrollOffset).toBe(1000)
+  })
+
+  test('keeps the offset of a hidden element', () => {
+    // `display: none` reads as 0 with no content, and the browser puts the
+    // position back when the element shows.
+    const { el, v } = mountAt(1000)
+    el.scrollTop = 0
+    setScrollHeight(el, 0)
+    Object.defineProperty(el, 'clientHeight', { value: 0 })
+    v._willUpdate()
+
+    expect(v.scrollOffset).toBe(1000)
+  })
+
+  test('leaves a scroll in progress to its scroll event', () => {
+    const { el, v } = mountAt(1000)
+    v.isScrolling = true
+    v.scrollDirection = 'forward'
+    el.scrollTop = 0
+    v._willUpdate()
+    el.dispatchEvent(new Event('scroll'))
+
+    expect(v.scrollOffset).toBe(0)
+    expect(v.scrollDirection).toBe('backward')
+  })
+
+  test('keeps the offset of a list anchored to the end', () => {
+    // It still has to count as at the end, or it stops following appends.
+    const { el, v, writes } = mountAt(4600, {
+      anchorTo: 'end',
+      followOnAppend: true,
+    })
+    el.scrollTop = 0
+    v._willUpdate()
+    expect(v.isAtEnd()).toBe(true)
+
+    v.setOptions({ ...v.options, count: 101 })
+    v._willUpdate()
+    expect(writes().at(-1)).toBe(4600)
+  })
+
+  test('keeps the row a prepend in the same update anchors', () => {
+    const { el, v, writes } = mountAt(1000, {
+      anchorTo: 'end',
+      getItemKey: (i: number) => i,
+    })
+    v.getVirtualItems()
+    v.setOptions({
+      ...v.options,
+      count: 110,
+      getItemKey: (i: number) => i - 10,
+    })
+    el.scrollTop = 0
+    v._willUpdate()
+
+    expect(writes().at(-1)).toBe(1500)
+  })
+
+  test('keeps an initialOffset the element could not take yet', () => {
+    const el = makeScrollElement(0, 400)
+    const { v } = makeVirtualizer(() => el, 1000)
+    v._willUpdate()
+    setScrollHeight(el, 5000)
+    v._willUpdate()
+
+    expect(v.scrollOffset).toBe(1000)
+  })
+
+  test('keeps the offset a custom observer reports', () => {
+    // Scrolled some other way: the element itself stays at 0.
+    const el = makeScrollElement(0)
+    let report: (offset: number, isScrolling: boolean) => void = () => {}
+    const v = new Virtualizer({
+      count: 100,
+      estimateSize: () => 50,
+      getScrollElement: () => el,
+      scrollToFn: () => {},
+      observeElementRect,
+      observeElementOffset: (_, cb) => {
+        report = cb
+      },
+    })
+    v._willUpdate()
+    report(1000, false)
+    v._willUpdate()
+
+    expect(v.scrollOffset).toBe(1000)
+  })
+
+  test('keeps a held correction on top of 0', () => {
+    const { el, v } = mountAt(1000)
+    v['_holdOffset'] = 200
+    // Not writable yet, so the update does not write the hold.
+    v['_canWriteScroll'] = () => false
+    el.scrollTop = 0
+    v._willUpdate()
+
+    expect(v.scrollOffset).toBe(200)
   })
 })

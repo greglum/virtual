@@ -1911,6 +1911,40 @@ test('stops observing rows that a microtask render detaches in a row delivery', 
   expect(virtualizer.elementsCache.has(5)).toBe(false)
 })
 
+test.each([
+  ['one microtask', 1],
+  ['several microtasks', 5],
+])(
+  'observes rows that a render mounts %s after a row delivery in the next frame (#1501)',
+  async (_name, hops) => {
+    let rendering = false
+    const { virtualizer, sizes, node, deliver, observe, flush } =
+      setupResizeBatch((instance) => {
+        if (!rendering) return
+        let render = Promise.resolve()
+        for (let i = 1; i < hops; i++) render = render.then(() => {})
+        render.then(() => instance.measureElement(node(10)))
+      })
+    const observed = () => observe.mock.calls.map(([target]) => target)
+    sizes.set(10, 120)
+    sizes.set(3, 20)
+    rendering = true
+    deliver([3])
+    await flushMicrotasks()
+
+    expect(observed()).not.toContain(node(10))
+    flush()
+    expect(observed()).toContain(node(10))
+
+    // A task ends the delivery: a later mount is observed at once.
+    await flushMicrotasks()
+    sizes.set(11, 130)
+    rendering = false
+    virtualizer.measureElement(node(11))
+    expect(observed()).toContain(node(11))
+  },
+)
+
 test('queues one microtask for any number of null refs', async () => {
   const { virtualizer } = setupMicrotaskRender()
   await flushMicrotasks()
@@ -2299,3 +2333,81 @@ test.each([
     }
   },
 )
+
+test('useCachedMeasurements keeps the viewport size while the list is hidden (#823)', () => {
+  let setRect: (rect: { width: number; height: number }) => void = () => {}
+  const options = {
+    count: 100,
+    estimateSize: () => 50,
+    getScrollElement: () => ({}) as HTMLDivElement,
+    scrollToFn: vi.fn(),
+    observeElementRect: (
+      _instance: unknown,
+      cb: (rect: { width: number; height: number }) => void,
+    ) => {
+      setRect = cb
+      cb({ width: 400, height: 600 })
+      return () => {}
+    },
+    observeElementOffset: (
+      _instance: unknown,
+      cb: (offset: number, isScrolling: boolean) => void,
+    ) => {
+      cb(0, false)
+      return () => {}
+    },
+  }
+  const virtualizer = new Virtualizer<HTMLDivElement, HTMLElement>(options)
+  virtualizer._willUpdate()
+  expect(virtualizer.getVirtualIndexes()).toHaveLength(12 + 1)
+
+  virtualizer.setOptions({ ...options, useCachedMeasurements: true })
+  setRect({ width: 0, height: 0 })
+  expect(virtualizer.scrollRect).toEqual({ width: 400, height: 600 })
+  expect(virtualizer.getVirtualIndexes()).toHaveLength(12 + 1)
+
+  setRect({ width: 400, height: 300 })
+  expect(virtualizer.scrollRect).toEqual({ width: 400, height: 600 })
+
+  virtualizer.setOptions({ ...options, useCachedMeasurements: false })
+  setRect({ width: 0, height: 0 })
+  expect(virtualizer.getVirtualIndexes()).toHaveLength(0)
+})
+
+test('useCachedMeasurements uses initialRect when nothing was measured', () => {
+  let setRect: (rect: { width: number; height: number }) => void = () => {}
+  const options = {
+    count: 100,
+    estimateSize: () => 50,
+    initialRect: { width: 400, height: 300 },
+    useCachedMeasurements: true,
+    getScrollElement: () => ({}) as HTMLDivElement,
+    scrollToFn: vi.fn(),
+    observeElementRect: (
+      _instance: unknown,
+      cb: (rect: { width: number; height: number }) => void,
+    ) => {
+      setRect = cb
+      cb({ width: 0, height: 0 })
+      return () => {}
+    },
+    observeElementOffset: (
+      _instance: unknown,
+      cb: (offset: number, isScrolling: boolean) => void,
+    ) => {
+      cb(0, false)
+      return () => {}
+    },
+  }
+  const virtualizer = new Virtualizer<HTMLDivElement, HTMLElement>(options)
+  virtualizer._willUpdate()
+  expect(virtualizer.getVirtualIndexes()).toHaveLength(6 + 1)
+
+  // `initialRect` is the size it holds while the option is on.
+  setRect({ width: 400, height: 600 })
+  expect(virtualizer.getVirtualIndexes()).toHaveLength(6 + 1)
+
+  virtualizer.setOptions({ ...options, useCachedMeasurements: false })
+  setRect({ width: 400, height: 600 })
+  expect(virtualizer.getVirtualIndexes()).toHaveLength(12 + 1)
+})
