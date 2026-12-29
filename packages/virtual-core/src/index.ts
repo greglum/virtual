@@ -181,13 +181,26 @@ const getWindowRect = (win: Window): Rect => {
   const root = doc?.compatMode === 'BackCompat' ? null : doc?.documentElement
   const clientWidth = root?.clientWidth ?? 0
   const clientHeight = root?.clientHeight ?? 0
+  // Per CSSOM View, elementFromPoint(x, y) returns null when (x, y) falls
+  // outside the layout viewport excluding classic scrollbars, and returns an
+  // element (at least the root) when inside. This distinguishes classic
+  // scrollbars from mobile layout-viewport expansion and fractional
+  // initial-scale rounding, where innerWidth/Height > clientWidth/Height with
+  // no scrollbar inset.
+  const isScrollbarInset = (x: number, y: number) =>
+    typeof doc?.elementFromPoint !== 'function' ||
+    doc.elementFromPoint(x, y) === null
   return {
     width:
-      clientWidth > 0 && clientWidth < win.innerWidth
+      clientWidth > 0 &&
+      clientWidth < win.innerWidth &&
+      isScrollbarInset(clientWidth, 0)
         ? clientWidth
         : win.innerWidth,
     height:
-      clientHeight > 0 && clientHeight < win.innerHeight
+      clientHeight > 0 &&
+      clientHeight < win.innerHeight &&
+      isScrollbarInset(0, clientHeight)
         ? clientHeight
         : win.innerHeight,
   }
@@ -202,20 +215,25 @@ export const observeWindowRect = (
     return
   }
 
-  const handler = () => {
-    cb(getWindowRect(element))
-  }
-  handler()
+  let lastRect = getWindowRect(element)
+  cb(lastRect)
 
-  const visualViewport = element.visualViewport
+  const handler = () => {
+    lastRect = getWindowRect(element)
+    cb(lastRect)
+  }
+
+  const visualViewport =
+    typeof element.visualViewport?.addEventListener === 'function' &&
+    typeof element.visualViewport.removeEventListener === 'function'
+      ? element.visualViewport
+      : null
   const onVisualViewportResize = () => {
     const next = getWindowRect(element)
-    if (
-      instance.scrollRect?.width === next.width &&
-      instance.scrollRect?.height === next.height
-    ) {
+    if (next.width === lastRect.width && next.height === lastRect.height) {
       return
     }
+    lastRect = next
     cb(next)
   }
 

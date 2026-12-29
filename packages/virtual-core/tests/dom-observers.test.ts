@@ -451,6 +451,8 @@ function createMockWindow(opts: {
   compatMode?: string
   withDocument?: boolean
   withVisualViewport?: boolean
+  visualViewport?: unknown
+  elementFromPoint?: (x: number, y: number) => unknown
 }) {
   const listeners = new Map<string, Set<EventListener>>()
   const vvListeners = new Map<string, Set<EventListener>>()
@@ -515,10 +517,15 @@ function createMockWindow(opts: {
     win.document = {
       compatMode: opts.compatMode ?? 'CSS1Compat',
       documentElement: docEl,
+      ...(opts.elementFromPoint
+        ? { elementFromPoint: opts.elementFromPoint }
+        : {}),
     }
   }
 
-  if (opts.withVisualViewport) {
+  if ('visualViewport' in opts) {
+    win.visualViewport = opts.visualViewport
+  } else if (opts.withVisualViewport) {
     win.visualViewport = {
       addEventListener: addTo(vvListeners),
       removeEventListener: removeFrom(vvListeners),
@@ -881,3 +888,170 @@ test('window scrollbar: quirks mode preserves innerHeight so inflated documentEl
 
   cleanup()
 })
+
+test('observeWindowRect: keeps innerWidth/innerHeight on mobile viewport expansion and initial-scale rounding', async () => {
+  // Mobile Chromium layout-viewport expansion: 390x844 ICB expanded to 600x1299 for 600x5000 content.
+  const expanded = createMockWindow({
+    innerWidth: 600,
+    innerHeight: 1299,
+    clientWidth: 390,
+    clientHeight: 844,
+    scrollWidth: 600,
+    scrollHeight: 5000,
+    elementFromPoint: (x, y) =>
+      x >= 0 && x < 600 && y >= 0 && y < 1299 ? ({} as Element) : null,
+  })
+  expanded.win.scrollTo = ({ top }: ScrollToOptions) => {
+    if (typeof top === 'number') {
+      expanded.win.scrollY = Math.max(0, Math.min(top, 5000 - 1299))
+    }
+    expanded.win.requestAnimationFrame(() => expanded.dispatch('scroll'))
+  }
+
+  const virtualizer = new Virtualizer<Window, HTMLDivElement>({
+    count: 100,
+    estimateSize: () => 50,
+    getScrollElement: () => expanded.win,
+    scrollToFn: windowScroll,
+    observeElementRect: observeWindowRect,
+    observeElementOffset: observeWindowOffset,
+  })
+  const cleanup = virtualizer._didMount()
+  virtualizer._willUpdate()
+
+  expect(virtualizer.scrollRect).toEqual({ width: 600, height: 1299 })
+  expect((virtualizer as any)._elementMaxScrollOffset()).toBe(3701)
+
+  let settled: boolean | null = null
+  virtualizer.scrollToEnd({
+    onSettled: (ok) => {
+      settled = ok
+    },
+  })
+  expanded.flushRafs()
+  await Promise.resolve()
+
+  expect(expanded.win.scrollY).toBe(3701)
+  expect(settled).toBe(true)
+  expect(virtualizer.isAtEnd()).toBe(true)
+  expect(virtualizer.getDistanceFromEnd()).toBe(0)
+  cleanup()
+
+  // Fractional initial-scale=0.75 rounding (1126 vs 1125): boundary point is inside layout viewport.
+  const scaled = createMockWindow({
+    innerWidth: 520,
+    innerHeight: 1126,
+    clientWidth: 520,
+    clientHeight: 1125,
+    scrollWidth: 520,
+    scrollHeight: 5000,
+    elementFromPoint: (x, y) =>
+      x >= 0 && x < 520 && y >= 0 && y < 1126 ? ({} as Element) : null,
+  })
+  const scaledCb = vi.fn()
+  const scaledCleanup = observeWindowRect(
+    makeObserveInstance(scaled.win) as any,
+    scaledCb,
+  )
+  expect(scaledCb).toHaveBeenCalledWith({ width: 520, height: 1126 })
+  scaledCleanup?.()
+
+  // Classic scrollbar with elementFromPoint: boundary point falls on scrollbar and returns null.
+  const classic = createMockWindow({
+    innerWidth: 800,
+    innerHeight: 600,
+    clientWidth: 784,
+    clientHeight: 584,
+    elementFromPoint: (x, y) =>
+      x >= 0 && x < 784 && y >= 0 && y < 584 ? ({} as Element) : null,
+  })
+  const classicCb = vi.fn()
+  const classicCleanup = observeWindowRect(
+    makeObserveInstance(classic.win) as any,
+    classicCb,
+  )
+  expect(classicCb).toHaveBeenCalledWith({ width: 784, height: 584 })
+  classicCleanup?.()
+})
+
+test('observeWindowRect: deduplicates direct observer callbacks independently of instance.scrollRect', () => {
+  const { win, docEl, dispatch, dispatchVisualViewport } = createMockWindow({
+    innerWidth: 800,
+    innerHeight: 600,
+    clientWidth: 800,
+    clientHeight: 600,
+    withVisualViewport: true,
+  })
+  const instance = makeObserveInstance(win)
+  // instance.scrollRect is unset (null/undefined) and cb never mutates it.
+  const cb = vi.fn()
+  const cleanup = observeWindowRect(instance as any, cb)
+
+  expect(cb).toHaveBeenCalledTimes(1)
+  expect(cb).toHaveBeenLastCalledWith({ width: 800, height: 600 })
+
+  // Pinch-zoom fires visualViewport resize without changing layout rect -> no extra callback.
+  cb.mockClear()
+  dispatchVisualViewport('resize')
+  expect(cb).not.toHaveBeenCalled()
+
+  // Normal window resize fires window resize then visualViewport resize -> single callback.
+  win.innerWidth = 900
+  win.innerHeight = 700
+  docEl.clientWidth = 900
+  docEl.clientHeight = 700
+  dispatch('resize')
+  dispatchVisualViewport('resize')
+  expect(cb).toHaveBeenCalledTimes(1)
+  expect(cb).toHaveBeenLastCalledWith({ width: 900, height: 700 })
+
+  // Classic scrollbar toggle fires visualViewport resize alone -> single callback, then deduplicated.
+  cb.mockClear()
+  docEl.clientWidth = 884
+  docEl.clientHeight = 684
+  dispatchVisualViewport('resize')
+  dispatchVisualViewport('resize')
+  expect(cb).toHaveBeenCalledTimes(1)
+  expect(cb).toHaveBeenLastCalledWith({ width: 884, height: 684 })
+
+  cleanup?.()
+})
+
+test.each([
+  { name: 'empty object', visualViewport: {} },
+  {
+    name: 'missing removeEventListener',
+    visualViewport: { addEventListener: vi.fn() },
+  },
+  {
+    name: 'missing addEventListener',
+    visualViewport: { removeEventListener: vi.fn() },
+  },
+])(
+  'observeWindowRect: tolerates partial visualViewport mock ($name) without throwing or leaking window listener',
+  ({ visualViewport }) => {
+    const { win, docEl, listeners, dispatch } = createMockWindow({
+      innerWidth: 800,
+      innerHeight: 600,
+      clientWidth: 784,
+      clientHeight: 584,
+      visualViewport,
+    })
+    const cb = vi.fn()
+    const cleanup = observeWindowRect(makeObserveInstance(win) as any, cb)
+
+    expect(cb).toHaveBeenCalledWith({ width: 784, height: 584 })
+    expect(listeners.get('resize')?.size).toBe(1)
+    if ('addEventListener' in visualViewport) {
+      expect(visualViewport.addEventListener).not.toHaveBeenCalled()
+    }
+
+    win.innerWidth = 900
+    docEl.clientWidth = 884
+    dispatch('resize')
+    expect(cb).toHaveBeenLastCalledWith({ width: 884, height: 584 })
+
+    expect(() => cleanup?.()).not.toThrow()
+    expect(listeners.get('resize')?.size).toBe(0)
+  },
+)
